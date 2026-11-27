@@ -428,12 +428,14 @@ def project_logical_sizes(connection: sqlite3.Connection) -> dict[str, int]:
 
 
 def validate_session_schema(connection: sqlite3.Connection) -> None:
-    """Require the complete known session schema needed for safe estimates/deletes.
+    """Require the legacy mutation schema needed for prune estimates/deletes.
 
     Parameters: ``connection`` is an open selected SQLite database. Returns
     ``None`` after requiring all current transfer-owned tables, rejecting unknown
     session-linked tables or triggers, and requiring session timestamps. Raises
-    :class:`PruneError` for unsupported schema; it does not mutate the database.
+    :class:`PruneError` for unsupported schema, including unported current v2;
+    it does not mutate the database. Read-only cross-family inspection estimates
+    are separately available from :mod:`opencode_db.schema`.
     """
     try:
         _validate_session_schema(connection, archive=False)

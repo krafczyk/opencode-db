@@ -84,9 +84,13 @@ not an existing regular file. Inspection opens SQLite only in `mode=ro` and
 refuses failed SQLite integrity or foreign-key checks.
 `list-projects` groups safe project metadata, worktrees, decoded sandboxes,
 registered project directories, workspace directory summaries, and session
-directory/count summaries. `show-project` adds deterministic session summaries
-and separate visible V2, legacy, and pending-input counts, but never prints any
-transcript text.
+directory/count summaries. Current v2 additionally reads registered `worktree`
+directories; its provider-private workspace bindings are not directory summaries.
+`show-project` adds deterministic session summaries and separate
+`visible_user_messages`, `completed_assistant_messages`, and `pending_inputs`
+counts, but never prints transcript text. Historical `v2_turns`/`legacy_turns`
+fields remain; for current v2, `v2_turns` counts users plus completed assistants.
+Pending synthetic items and controls have their own current-v2 counts.
 
 `list-sessions` lists all sessions, optionally scoped to one exact existing
 project, in `time_updated` newest-first and ID tie-break order. It renders only
@@ -97,18 +101,32 @@ transcript bodies. Use
 is a logical payload-byte count: the UTF-8/blob representation of every non-NULL
 value in the session row and every current known session-owned child row. It
 excludes SQLite record headers, pages, indexes, freelist, WAL, and schema bytes.
-Project estimates sum their sessions. Estimate commands require the complete
-known session schema and refuse unknown session-linked tables or triggers rather
-than omitting state.
+Legacy project estimates sum their sessions. Current-v2 estimates include the
+known dependency closure (including instruction blobs referenced only by retained
+events), and deduplicate shared state once per session/project estimate. Parent
+and fork ancestors can make individual estimates overlap; they are not a measure
+of reclaimable disk space. Estimate commands refuse unknown session-linked tables,
+triggers, versions, or missing required references rather than omitting state.
+See [Schema support and estimate semantics](docs/schema-support.md) for the exact
+family, ownership, migration, and event boundaries.
 
 `show-session` prints safe session and project metadata, those separate counts,
-then separate V2 and legacy transcript sections when present. It renders only
+then separate V2 and legacy transcript sections when appropriate. In a genuinely
+migrated v2 database, `session_v2` alone determines identity, Project and placement;
+retained legacy rows do not override it or duplicate its visible transcript.
+It renders only
 user, assistant, and system text; reasoning, tools, shell activity, compaction,
 and other non-text records are concise labels without tool inputs/results,
 shell command/output, or hidden context snapshots. Unpromoted inbox prompts are
 shown separately and promoted prompts are not repeated. Transcript output is
 intentionally private: protect stdout and do not redirect it to shared logs.
 There is no `--json` inspection mode.
+
+Current v2 recognition is **read-only support**. Export/import, sibling move,
+repair-move, native/staged prune (including vacuum-only), and cleanup candidate
+creation/installation explicitly refuse current-v2 layouts pending their owning
+ports. Existing v1 mutation admission is preserved. The tool does not run a
+migration or start OpenCode.
 
 ## Session transfer
 

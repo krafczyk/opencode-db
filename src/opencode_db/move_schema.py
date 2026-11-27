@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from .schema import SchemaError, refuse_v2_mutation
 
 
 def validate_schema(
@@ -20,7 +21,15 @@ def validate_schema(
     max_scalar_bytes: int,
     check_deadline: Callable[[], None],
 ) -> tuple[tuple[str, str, str, str | None], ...]:
-    """Return a bounded fingerprint only for the closed supported move schema."""
+    """Return a bounded legacy move fingerprint; refuse unported v2 mutations.
+
+    ``connection`` and bounded callbacks supply read-only metadata access.
+    Raises ``move_error`` for unsupported layouts or bounds; performs no writes.
+    """
+    try:
+        refuse_v2_mutation(connection)
+    except SchemaError as error:
+        raise move_error(str(error)) from error
     objects = connection.execute(
         "SELECT type, name, tbl_name, sql FROM sqlite_schema "
         "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name LIMIT ?",

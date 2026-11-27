@@ -1,3 +1,5 @@
 include docs/protocol.md
+include docs/schema-support.md
 include tests/private_acceptance.py
 include tests/sqlite_fixtures.py
+include tests/v2_schema.sql

@@ -7,6 +7,12 @@ OpenCode, starts OpenCode, inspects processes, or coordinates database users.
 
 ## Project and session inspection
 
+Read-only family support, current-v2 authority/counts, event versions, baseline
+and watermark semantics, shared dependency estimates and explicit mutation
+refusals are specified in [Schema support](schema-support.md). The legacy fields
+and grammar below remain supported; current-v2 never renders retained legacy
+messages a second time. All inspection reads share one read-only transaction.
+
 The human-only read-only inspection grammar is:
 
 ```text
@@ -36,6 +42,9 @@ project structure followed by deterministic session summaries. Every session
 summary starts with `session_id` and provides available safe metadata plus
 separate `v2_turns`, `legacy_turns`, and `pending_inputs` counts. Turn counts
 include only visible user/assistant rows. It never prints transcript text.
+`visible_user_messages` and `completed_assistant_messages` give separate counts;
+current-v2 also separates pending synthetic inputs and controls, and its
+`v2_turns` excludes incomplete assistants.
 
 `show-session` requires exactly one matching session row and its one project
 row. It prints session metadata, project metadata, then separate turn/input
@@ -60,9 +69,11 @@ project filter requires one exact existing project. The optional session estimat
 flags and project estimate flags use logical payload bytes: the sum of each
 non-NULL value's UTF-8/blob representation in a session row and all current
 known owned child rows. SQLite record headers, pages, indexes, freelist, WAL,
-and schema bytes are excluded. Project estimates sum sessions. Estimate commands
-require the complete transfer-known session schema and reject unknown
+and schema bytes are excluded. Legacy project estimates sum sessions. Estimate commands
+require the supported family's complete session ownership and reject unknown
 session-linked tables and triggers instead of silently omitting persisted state.
+Current-v2 project/session estimates include deduplicated ancestor/blob/placement
+dependencies as specified in `schema-support.md`; they need not be additive.
 
 ## Active session pruning
 

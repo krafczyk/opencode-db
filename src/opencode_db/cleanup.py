@@ -35,6 +35,7 @@ from .artifacts import (
 )
 from .model import AcceptedSnapshot, Check, CleanupOutcome, Validation
 from .preview_state import checkpoint_files, open_checkpoint
+from .schema import SchemaError, refuse_v2_mutation
 from .target import (
     TargetEnvironment,
     TargetError,
@@ -127,6 +128,7 @@ def clean_snapshot(
     :class:`CleanupOutcome` classified ``complete``, ``uncertain``, or invalid.
     Raises no SQLite error to callers: malformed inputs and recovery failures
     become non-installable outcomes. The function rehashes retained inputs,
+    explicitly refuses current-v2 candidates as ``v2_cleanup_unsupported``,
     writes SQLite only in scratch, and persists a private candidate/report only
     after all validation and digest checks pass. Completed stages are fsynced in
     registered scratch and rehashed before resumption. Timeout, interruption and
@@ -187,6 +189,11 @@ def _clean_snapshot(
         existing = load_preview_candidate(snapshot, started=started, deadline_seconds=deadline_seconds)
         if existing is not None:
             retained, report_path, report, report_digest = existing
+            connection = sqlite3.connect(f"{retained.as_uri()}?mode=ro&immutable=1", uri=True)
+            try:
+                _require_legacy_cleanup(connection)
+            finally:
+                connection.close()
             validation = Validation(**{key: Check(value) for key, value in report["validation"].items()})
             if validation != Validation(Check.PASS, Check.PASS, Check.PASS, Check.PASS, Check.PASS):
                 raise CleanupError("preview_checkpoint_invalid")
@@ -233,6 +240,7 @@ def _clean_snapshot(
             try:
                 _set_deadline_handler(source, started, deadline_seconds)
                 _check_deadline(started, deadline_seconds)
+                _require_legacy_cleanup(source)
                 passive_checkpoint = _checkpoint(source, "PASSIVE", hooks)
                 _check_deadline(started, deadline_seconds)
                 truncate_checkpoint = _checkpoint(source, "TRUNCATE", hooks)
@@ -255,6 +263,7 @@ def _clean_snapshot(
             _remove_scratch_files(workdir, "candidate.sqlite")
             source = sqlite3.connect(f"{scratch_main.as_uri()}?mode=ro&immutable=1", uri=True)
             try:
+                _require_legacy_cleanup(source)
                 if hooks and hooks.before_backup:
                     hooks.before_backup(candidate)
                 _backup(source, candidate, started, deadline_seconds)
@@ -268,6 +277,11 @@ def _clean_snapshot(
             foreign_keys=Check.PASS if checkpoint_state.reached("foreign_keys") else Check.NOT_RUN,
             checkpoint=Check.PASS,
         )
+        connection = sqlite3.connect(f"{candidate.as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            _require_legacy_cleanup(connection)
+        finally:
+            connection.close()
 
         def checked(stage: str) -> None:
             checkpoint_state.save(stage)
@@ -583,6 +597,7 @@ def _validate_candidate(
         try:
             _set_deadline_handler(connection, started, deadline_seconds)
             _check_deadline(started, deadline_seconds)
+            _require_legacy_cleanup(connection)
             if progress:
                 progress("reusing integrity check" if completed and completed.integrity == Check.PASS else "checking integrity")
             integrity_rows = [("ok",)] if completed and completed.integrity == Check.PASS else connection.execute("PRAGMA integrity_check").fetchall()
@@ -617,7 +632,7 @@ def _validate_candidate(
             else Check.FAIL
         )
     except (CleanupError, sqlite3.Error, OSError) as error:
-        if isinstance(error, OSError) or isinstance(error, CleanupError) and error.code == "deadline_exceeded" or storage_failure(error, candidate.parent):
+        if isinstance(error, OSError) or isinstance(error, CleanupError) and error.code in {"deadline_exceeded", "v2_cleanup_unsupported"} or storage_failure(error, candidate.parent):
             raise
         _check_deadline(started, deadline_seconds)
     return (
@@ -741,6 +756,14 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
         }
     except sqlite3.Error:
         return set()
+
+
+def _require_legacy_cleanup(connection: sqlite3.Connection) -> None:
+    """Keep schema recognition from admitting unported v2 cleanup candidates."""
+    try:
+        refuse_v2_mutation(connection)
+    except SchemaError as error:
+        raise CleanupError("v2_cleanup_unsupported") from error
 
 
 def _has_columns(

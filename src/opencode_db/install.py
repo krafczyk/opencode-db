@@ -37,6 +37,7 @@ from .model import (
     SourceFile,
     Validation,
 )
+from .schema import SchemaError, refuse_v2_mutation
 from .target import (
     TargetEnvironment,
     TargetError,
@@ -108,7 +109,8 @@ def install_candidate(
     ``approve_uncertain_report`` must equal the report
     digest for uncertain evidence, and the deadline is finite. Returns a
     terminal or incomplete :class:`InstallOutcome`. Before active mutation it
-    refuses on changed evidence; after mutation it leaves durable recovery
+    refuses on changed evidence or unported current-v2 candidate schemas
+    (``v2_cleanup_unsupported``); after mutation it leaves durable recovery
     state. It opens SQLite only for non-migrating candidate and active
     validation and never invokes OpenCode or inspects processes.
     """
@@ -123,6 +125,14 @@ def install_candidate(
         )
         if selected != candidate:
             raise InstallError("candidate_changed")
+        connection = sqlite3.connect(f"{selected.candidate_path.as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            try:
+                refuse_v2_mutation(connection)
+            except SchemaError as error:
+                raise InstallError("v2_cleanup_unsupported") from error
+        finally:
+            connection.close()
         target = resolve_target(database)
         snapshot = _load_snapshot_for_candidate(database, selected, work_dir=work_dir)
         _require_manifest_matches(

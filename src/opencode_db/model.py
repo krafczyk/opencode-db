@@ -466,6 +466,7 @@ class Result:
             "scratch_capacity": "Scratch storage capacity or inodes are unavailable.",
             "artifact_not_private": "Private artifact storage cannot be established.",
             "artifact_schema_unsupported": "Retained artifact state is not a supported schema.",
+            "v2_cleanup_unsupported": "V2 database cleanup is not supported by this operation.",
             "scratch_invalid": "Scratch storage must be an absolute filesystem path.",
             "work_invalid": "--work-dir requires an absolute filesystem path.",
             "work_not_private": "--work-dir must be an existing mode-0700 directory.",

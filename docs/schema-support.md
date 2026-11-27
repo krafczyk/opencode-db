@@ -1,0 +1,192 @@
+# Read-only schema support (U25)
+
+This is the standalone tool's R18–R19 schema boundary. It does not change native
+OpenCode validation or constitute actual-binary migration/adoption evidence.
+
+## Families and authority
+
+`opencode_db.schema.detect_schema(connection)` returns immutable family/table
+metadata. Its caller owns the connection and read transaction. Inspection opens
+only the selected existing file with `mode=ro`, begins one consistent transaction,
+and performs integrity/FK checks. No migration, checkpoint, journal-policy change,
+process inspection, provider work or OpenCode startup occurs.
+
+| Family | Identity / placement | Visible and pending history |
+| --- | --- | --- |
+| `v1` | `session` and `project` | Legacy `message`/`part`, optionally with `event`/`event_sequence`; absent transitional tables are not invented |
+| `transitional` | Pre-split `session` | Known `session_message`, `session_input` (both `seq` and `admitted_seq` input orderings), and opaque inline `session_context_epoch`; separate legacy history remains visible |
+| `v2` | `session_v2` and `project`, even when legacy tables/IDs persist | Only current `session_message` projections are visible; consume-only `session_inbox` plus retained predecessor `session_pending` are pending, not visible messages |
+
+Without `session_v2`, the presence of any known `session_message`, `session_input`,
+or `session_context_epoch` table distinguishes `transitional` from `v1`.
+Event tables alone do not: native migration `20260323234822_events` predates
+session projections. Their session-owned rows still contribute to legacy estimates.
+
+Current v2 requires the pinned column and FK ownership layouts for the session,
+instruction, inbox/pending, event, KV, workspace and worktree tables. Known native
+migration IDs are recognized through `20261007190000_azure_cli_external_credential`
+(49 current IDs, plus historical pre-split marker
+`20260730195856_optional_session_title`). A journal is not proof that native
+migration actually ran. With retained nonempty legacy sessions, the KV marker
+`migration.v1-v2` must be `{"phase":"completed"}`. A fresh bootstrap with no legacy
+sessions need not have that marker. In-progress/unknown markers refuse.
+
+Unknown current columns, event/message types or versions, mixed old input/epoch
+tables with `session_v2`, unknown session-linked tables (selector columns or FKs),
+linked triggers, and unavailable required ownership dependencies refuse. Advanced
+pre-split instruction-table layouts are explicitly unsupported, not guessed to be
+current v2. Legacy inspection retains column-based compatibility; legacy mutation
+schema admission is unchanged and remains stricter than minimal inspection.
+
+Visible user rows and **completed** assistant rows (`data.time.completed`) are
+reported separately from pending user inputs. Current-v2 pending synthetic items
+and compaction/move controls have separate counts. Retained legacy rows are not
+counted again as visible current-v2 history. Duplicate pending IDs or IDs already
+visible are refused. Only `show-session` prints selected transcript/pending-user
+text; project/list views omit message bodies, instruction values, session metadata,
+permissions, model/provider metadata, workspace bindings and all credential rows.
+
+## Estimates and non-FK ownership
+
+Public read-only primitives are `session_logical_sizes(connection, project_id=...,
+session_id=...)`, `project_logical_sizes(connection)`, and
+`project_logical_bytes(connection, project_id)`. They return integer byte counts
+and raise `SchemaError` for unsupported/incomplete ownership; SQLite read failures
+remain SQLite errors. They perform no SQL writes and require a caller-owned
+consistent read transaction. Inspection maps refusals to `InspectionError`.
+
+Bytes are SQLite's `length(CAST(value AS BLOB))` for every non-NULL stored value.
+This includes numeric textual representations, not SQLite record/page storage.
+Indexes, schema, freelist, WAL/SHM/journals, external snapshots/files and physical
+overhead are excluded. These are session-state logical estimates, not total DB
+size, export sizes, removable bytes or a prune preview for current v2.
+
+- V1 requires the legacy session/message/part/todo/share family for estimates;
+  present event tables and transitional projection/input/epoch tables are also included.
+  Every column is charged; context baselines/snapshots remain opaque inline bytes.
+- V2 directly owns `session_v2`, `session_message`, `session_inbox`,
+  `session_pending`, `instruction_entry`, `instruction_state`, and the matching
+  session `event_sequence`/`event` rows. Matching retained legacy
+  `session`/`message`/`part`/`todo`/`session_share` rows are charged under the
+  **current** session's Project, not their stale legacy Project.
+- Message IDs inside same-session events/revert state refer to projections or
+  historical facts already charged to that aggregate, not additional row owners.
+  They are not generically required to survive in current projections: revert
+  can remove projected messages while retaining events. External snapshot/file
+  IDs do not authorize filesystem traversal or an external-file size claim.
+- Current `parent_id` and `fork_session_id`, and retained created/forked event
+  parents, extend a session's closure to the ancestor's complete supported
+  session state. Fork boundaries use native `before`/`through` plus `messageID`
+  and must resolve to the recorded parent's projection. Closure is finite and
+  deduplicated, including repeated/cyclic ancestor links; it never pulls children.
+  A deleted parent or a parent revert that removed the recorded fork boundary
+  therefore refuses a complete closure estimate; metadata inspection remains
+  available when declared integrity/FKs are valid.
+- `instruction_state.initial_values` and `current_values` are source-key → hash
+  maps. Retained `session.instructions.updated.2` deltas also retain blobs
+  (`removed` is a tombstone, not a hash), as do `session.forked.2.instructions`.
+  All referenced `instruction_blob` rows must exist, even when referenced **only
+  by history**. `instruction_entry.value` is inline JSON, not a hash reference.
+- Current workspace rows, the exact-location `mkchad.directory:[directory,workspace]`
+  KV binding, and `mkchad.instructions-reset:SESSION` KV cutoff are dependencies.
+  Bindings never override authoritative session Project/placement. Project
+  resolution event aggregates (`worktree.resolved.1`) are shared placement-replay
+  dependencies. Only their stored bytes are included; no replay is performed.
+- Blobs, workspace/binding and project-event dependencies are charged once per
+  closure. A project's estimate unions its sessions' closures, so it is **not**
+  the sum of overlapping current-v2 session estimates. Projects can overlap when
+  ancestors belong elsewhere. Projects without authoritative sessions report 0.
+- Unreferenced blobs, dormant legacy-only sessions and confirmed deleted-session
+  event aggregates are not payload owned by an extant current session. A retained
+  Session event aggregate with neither a current session nor a retained
+  `session.deleted.2` fact has unknown ownership and refuses estimates. Project records,
+  worktree registrations, global configuration/KV and credential/account tables
+  are not session payload. Arbitrary JSON metadata, files and snapshot IDs are
+  opaque values, not a generic reference-discovery interface.
+
+Non-FK dependency failures explicitly refuse estimates; basic metadata inspection
+does not claim dependency completeness. Declared FK/integrity failures always
+refuse inspection. A selected transcript does not parse another session's body.
+
+## Baseline, watermark, retained tail
+
+Native `v1-migration.bun.ts` writes transformed messages as a **projection
+baseline**, reserves their highest sequence in `event_sequence`, and does not
+manufacture corresponding v2 events. A fork similarly copies settled projections
+and reserves their sequence range. Native Bus advances watermarks even with
+event persistence disabled (the default); retained events are optional and may
+begin after an imported baseline or have gaps. The tool neither demands a complete
+event prefix nor treats a high watermark as evidence of retained event rows.
+Stored message/input/instruction/event sequences must fit their aggregate's
+reserved watermark; absent/behind/malformed watermarks refuse estimates.
+
+The retained `event.type` encoding is `TYPE.VERSION`, **not** a JSON envelope or
+an `@VERSION` suffix. Supported current Session durable events use version 1,
+except `deleted`, `forked`, `instructions.updated`, `tool.success`, and
+`tool.failed`, which use version 2. The MkChad internal `instructions.reset.1`
+and replay-only `message.content.updated.1` are included; live stream deltas are
+not durable events. `worktree.resolved.1` uses Project aggregate ownership.
+Unknown retained event types/versions refuse rather than claiming full estimates.
+
+## Mutation boundary
+
+Schema recognition does not grant mutation admission. Current-v2 indicators
+explicitly refuse export/import, move/repair-move, native and staged prune,
+vacuum-only, and cleanup preview/candidate installation. Cleanup uses
+`v2_cleanup_unsupported`; other operations provide a bounded v2-not-supported
+refusal. Existing retained installation recovery/rollback remains byte-evidence
+based; U25 adds no new v2 recovery capability. U26/U36/U37/U27 own those ports.
+
+## Fixture/source provenance and verification
+
+Source reviewed at native commit `795e88fba7b7bb51755873af52672a8281ceeca8`, based
+on upstream `4617210822bdbb31e5749751afbfb4584ccedac8` (manifest 2.0.26):
+
+- Core `session/{sql,instruction-state,projector,history}.ts` and
+  `session/mkchad-directory-state.ts` define current ownership and placement.
+- Core `database/{schema.gen,migration.gen,migration,v1-migration.bun}.ts`,
+  migrations `20260127222353`, `20260323234822`, `20260603040000`, `20260604172448`,
+  `20260605003541`, `20260622142730`, `20260804233008`, `20260812181746`, and
+  current project/worktree/workspace/KV/event SQL define the persisted families.
+- Core `bus.ts` and Schema `event.ts`, `session-event.ts`, `session-message.ts`,
+  `session-fork.ts` define event suffixes, versions, optional archival and bounds.
+
+`tests/v2_schema.sql` transcribes native current column order/types/defaults and
+PK/FK ownership, plus the initial legacy DDL and its retained session-column
+additions from the pinned migration chain. It keeps
+the ownership/ordering indexes, not every performance index or global account
+table. Fixture values are synthetic. `sqlite_fixtures.create_legacy_database`
+uses the retained legacy DDL and the named pre-split projection/input/epoch
+migrations. Its `events=True` non-transitional case uses the original
+`20260323234822_events` DDL (before `owner_id`/`created` additions) and synthetic
+session-owned event rows; `create_v2_database` models a completed migration with changed v2
+Project/placement, legacy duplicates, optional retained tail and history-only
+blobs. These fixtures are source-backed layouts, **not** native migration output.
+Actual Bun migration is U28's gate.
+
+Focused checks: `python3 -B -m unittest discover -s tests -p test_v2_schema.py -v`,
+then `test_inspect.py`, `test_target.py`, and affected mutation suites. The child
+boundary remains `python3 -B -m unittest discover -s tests -v`, external-bytecode
+compile checks and isolated installed-package smoke. Use the environment's
+isolating supervisor for executable checks; never substitute live DB defaults.
+
+The U25 authoritative final run passed all **270 tests** with default warnings,
+and all **43 Python modules** compiled with bytecode outside the checkout.
+Source-transcribed current/legacy DDL, migration IDs and event versions matched
+the pinned native sources. Nine review lenses and independent validation found
+one historical family-classification defect; the source-backed regression failed
+before the fix and passed afterward. Narrow coverage suggestions remain recorded
+as testing gaps rather than demonstrated defects.
+
+An actual isolated wheel build and install also passed v1/v2 inspection, estimates,
+privacy, source preservation, help and unported-v2 prune refusal. The build used
+the declared backend with task-local `setuptools==80.9.0`; no runtime dependency
+or system installation was added. Measured wheel
+`opencode_db-0.1.0-py3-none-any.whl` has SHA-256
+`f0feb91fb5ecb9645d08b2362042a5faa3a989db937ae36cc2a9e825032e4539`.
+Receipts are under `/tmp/opencode-db-v1/u25/runs/host-full-final`, `host-compile`,
+`host-source-ddl` and `host-wheel`. Earlier fixture/warning/build-prerequisite
+limitations remain in the task handbacks; they are not relabeled as passes.
+This package proof does not establish actual Bun migration or private-data
+acceptance. The port uses the separately authorized `mkchad-v1-2` worktree;
+concurrent uncommitted v1 help changes were not included.

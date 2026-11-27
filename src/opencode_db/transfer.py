@@ -4,6 +4,9 @@ The transfer archive is a private SQLite file containing only the current known
 session tables and closed metadata.  This module opens operator-selected
 databases only through SQLite ``mode=rw`` and refuses schemas that could omit
 unknown session-owned state.
+
+Current v2 schemas are explicitly refused until the transfer port owns their
+dependency closure; read-only recognition never grants transfer admission.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import tempfile
 
 from .artifacts import new_artifact_id
 from .target import TargetError, select_default_database
+from .schema import SchemaError, refuse_v2_mutation
 
 ARCHIVE_METADATA_TABLE = "_opencode_db_transfer_metadata"
 """Reserved table name holding the closed session-transfer archive metadata."""
@@ -473,6 +477,10 @@ def _columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
 
 def _validate_session_schema(connection: sqlite3.Connection, *, archive: bool) -> None:
     """Validate known session tables and refuse unknown session-linked persisted state."""
+    try:
+        refuse_v2_mutation(connection)
+    except SchemaError as error:
+        raise TransferError(str(error)) from error
     tables = _table_names(connection)
     required = set(SESSION_TABLES)
     if archive:
