@@ -84,14 +84,15 @@ class V2SchemaTests(unittest.TestCase):
                 with self.assertRaises(InspectionError):
                     inspect_database(path, "show-project", project_id="new", estimate_project_size=True)
 
-    def test_v2_mutation_admission_explicitly_refuses(self):
+    def test_v2_move_schema_admission_keeps_other_mutation_guards(self):
+        """U36 admits its closed schema without authorizing prune/legacy transfer."""
         with self.assertRaisesRegex(PruneError, "v2.*not supported"):
             plan_prune(PruneRequest(str(self.path), oldest="1"))
         with closing(sqlite3.connect(self.path)) as db, db:
             with self.assertRaisesRegex(TransferError, "v2.*not supported"):
                 _validate_session_schema(db, archive=False)
-            with self.assertRaisesRegex(RuntimeError, "v2.*not supported"):
-                move_schema.validate_schema(db, move_error=RuntimeError, quote=lambda s: '"'+s+'"', max_schema_objects=1000, max_fingerprint_bytes=1000000, max_scalar_bytes=100000, check_deadline=lambda: None)
+            fingerprint = move_schema.validate_schema(db, move_error=RuntimeError, quote=lambda s: '"'+s+'"', max_schema_objects=1000, max_fingerprint_bytes=1000000, max_scalar_bytes=100000, check_deadline=lambda: None)
+            self.assertTrue(any(row[1] == 'session_v2' for row in fingerprint))
 
     def test_shared_history_and_fork_ancestors_are_counted_once_per_project(self):
         from opencode_db.schema import session_logical_sizes, project_logical_sizes, SchemaError

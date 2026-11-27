@@ -122,8 +122,9 @@ shown separately and promoted prompts are not repeated. Transcript output is
 intentionally private: protect stdout and do not redirect it to shared logs.
 There is no `--json` inspection mode.
 
-Current v2 supports inspection, estimates and **placement-preserving transfer**.
-Sibling move, repair-move, native/staged prune (including vacuum-only), and
+Current v2 supports inspection, estimates, **placement-preserving transfer**,
+and bounded structured sibling move/repair-move as described below.
+Native/staged prune (including vacuum-only) and
 cleanup candidate creation/installation still explicitly refuse current-v2
 layouts pending their owning ports. Existing v1 mutation admission is preserved.
 The tool does not run a migration or start OpenCode.
@@ -275,6 +276,30 @@ the supported project worktree, sandbox, project-directory, session-directory,
 and non-null workspace-directory fields. Historical messages, prompts, tools,
 output, and other free-form content remain unchanged.
 
+On **current v2**, `session_v2` is placement authority; retained v1 `session`
+rows stay untouched. The operation also maps `worktree` registration keys,
+`mkchad.directory:[directory,workspace]` keys and their explicit `root`, and the
+source-defined structured locations in baseline location notices, pending move
+controls and retained placement events. It never performs generic JSON/string
+replacement. Relative subpaths, identity, timestamps, permissions, opaque metadata,
+prompt/assistant/instruction text and content-addressed blob keys/values survive.
+JSON objects containing changed structured fields may be reserialized; opaque
+string values inside them are preserved. Workspace IDs with a **null binding**
+are retained; non-null provider-owned bindings refuse relocation because no
+driver-specific mapping contract is defined. Unknown fields/schemas, missing
+non-FK dependencies, nested/third-family paths, conflicting target ownership and
+cross-Project placement facts refuse before writes. See the complete field list
+and limits in [schema support](docs/schema-support.md#structured-move-and-repair-move-u36).
+Both move and repair also refuse queued moves from another Project's current
+session into the selected Project, even without archived enqueue events. Foreign
+move-control observations participate in preview freshness and are never rewritten.
+
+Migrated projections remain a baseline, watermarks remain reserved, and the
+optional supported event tail remains optional. Only declared location fields
+are mapped; no events are synthesized, no prefix is invented and no history is
+replayed. This is offline metadata correction, not a live directory-control or
+instruction-refresh action. Arrange shutdown and concurrency safety yourself.
+
 ### Repairing a re-registered source family
 
 If OpenCode accesses a retained source checkout after `mv`, it can register that
@@ -306,6 +331,15 @@ complete selected state and applies all actions in one bounded transaction.
 Source and target filesystem content, timestamps, opaque history, and unrelated
 projects remain unchanged. Opening the retained source family again can
 re-register it, so delete, archive, or avoid that family after verification.
+
+Current-v2 repair uses the same captured Git/freshness/transaction rules. A
+duplicate `worktree` registration is dropped only when its strategy agrees;
+duplicate exact-location bindings are dropped only when their Project/root
+matches after both reviewed root mappings. Existing target timestamps and
+otherwise unchanged binding serialization survive; a contaminated target root
+is also rebased. Conflicts refuse rather than merging or overwriting an
+unrelated owner. Every remaining source structured location is rebased, with
+baseline history and instruction blobs preserved under the same v2 boundary.
 
 ## Standalone install
 

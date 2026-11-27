@@ -1,4 +1,4 @@
-# Schema, dependency inventory and transfer support (U25–U26)
+# Schema, dependency inventory, transfer and move support (U25–U26, U36)
 
 This is the standalone tool's R18–R19 schema boundary. It does not change native
 OpenCode validation or constitute actual-binary migration/adoption evidence.
@@ -191,14 +191,116 @@ binding either; destination-only bindings refuse without deleting shared state.
 V1 retains its stricter legacy transfer schema admission. Exact closed
 archive, collision and replacement rules are in [the protocol](protocol.md#session-transfer).
 
+## Structured move and repair-move (U36)
+
+The public `move.plan_sibling_move(MoveRequest)` and
+`move_repair.plan_move_repair(MoveRepairRequest)` APIs return immutable reviewed
+plans from one consistent read-only SQLite transaction. They retain the existing
+lexical flat-sibling topology, local bounded Git probes, dirty-tree acceptance,
+complete human previews and confirmation policy. A move requires matching origin
+identity (or root-commit fallback), attached/detached state, branch and HEAD;
+repair requires identity and captures branch/HEAD as freshness evidence, allowing
+an advanced target. Neither operation writes checkout bytes or contacts remotes.
+
+The public `apply_sibling_move(reviewed, progress=...,
+application_timeout_seconds=...)` and `apply_move_repair(reviewed,
+application_timeout_seconds=...)` return `None` after one atomic commit. Existing
+finite writer-lock, application deadline, schema/Git freshness, integrity/FK and
+rollback contracts remain. They raise bounded `MoveError` refusals or
+`MoveOperationalError` for local execution failures; SQLite/Git row contents and
+credentials are never diagnostics. Interruptions roll back and propagate after
+connection cleanup. No service/process/provider action occurs.
+
+The internal v2 adapter uses shared **read-only** schema/dependency selectors for
+closure validation, with independent move admission and target preflight. Known
+current v2 is required, including native Project/registration column layouts,
+permitted mutation constraints and no unknown linked state. Before writes, it
+re-captures schema, exact selected structured rows and a bounded digest of retained
+session/ancestor baseline, watermarks, optional tail, referenced current/history
+blobs, workspace/binding/reset and migration dependencies. Capture uses existing
+250,000-row / 64-MiB aggregate limits, 16-KiB location/ID bounds and 16-MiB structured
+JSON bounds; repeated dependency observations are conservatively charged. The
+shared global dependency inventory is size/row-bounded before materialization,
+so a database over those known-inventory bounds can refuse even for a small
+selected Project. Global event/binding and foreign current-session move-control
+observations participate in freshness; unrelated changes to those observations
+may also require a new preview. Unknown
+or missing non-FK references refuse, including root registration and history-only
+hashes. Read-only recognition/estimates never independently authorize mutation.
+
+### Exact writable current-v2 fields
+
+| Owner | Supported mapping |
+| --- | --- |
+| `project` selected ID | `worktree` and each `sandboxes` element |
+| `project_directory` selected Project | `directory` key; payload preserved |
+| `worktree` selected Project | `directory` key; strategy/timestamp preserved |
+| `session_v2` selected Project | `directory` only; workspace ID and relative `path` preserved |
+| `kv` `mkchad.directory:[directory,workspace]` belonging to selected Project | Exact key directory and JSON `root`; `projectID`, workspace identity and timestamps preserved; root requires its worktree row |
+| `session_message` `location-switched`, selected current sessions | `data.location.directory` and optional `data.previous.location.directory` |
+| `session_inbox` `move` / retained `session_pending` `move`, selected current sessions | `payload.location.directory` / `data.location.directory` |
+| `event` `session.created.1` / `session.moved.1`, selected current sessions | `data.location.directory`; moved control's optional `directoryControl.expectedSource.directory` and `directoryControl.root` |
+| `event` `session.inbox.enqueued.1` move item, selected current sessions | `data.item.payload.location.directory` |
+| `event` `worktree.resolved.1`, selected Project aggregate | `data.directory` |
+
+All locations must fit the same supported sibling family (or the explicit two
+families in repair). Cross-Project placement facts or other Project resolution
+facts adopting the selected Project refuse rather than authorizing foreign
+history edits. Null-bound workspace rows may be referenced and are never changed;
+provider-owned non-null bindings have no generic relocation contract and refuse.
+Extra location-reference/control/binding fields or duplicate structured JSON keys
+refuse rather than being silently discarded. Arbitrary JSON paths are not scanned
+for strings or interpreted as location authority. A JSON scalar containing an
+allowed changed field may be reserialized, preserving its other semantic values.
+
+Move requires vacant registration/binding target keys and no other Project's
+target placement. A source binding also used by another Project's current session
+refuses, as does foreign placement history referencing the selected Project.
+Both move and repair inspect bounded declared `move` payloads in `session_inbox`
+and `session_pending` belonging to other Projects' current sessions. A payload
+whose `projectID` names the selected Project refuses before DML regardless of
+optional archived enqueue events. These foreign rows are never rewritten;
+their observations enter the same freshness digest and under-lock recapture,
+so insertion after preview requires a new preview or refuses the inbound move.
+Other control types and arbitrary strings are not destination authority.
+Repair drops source sandbox duplicates as before, and compatible
+registration twins (`project_directory`: type/strategy; `worktree`: strategy).
+An exact-location binding twin drops only when its selected Project/root agrees
+after both roots receive their reviewed mappings. The target row is retained;
+its root alone is rebased if it was also contaminated, preserving other values.
+All other source fields rebase. Conflicts refuse before DML. Current IDs/Project
+ownership never change; retained legacy rows, even duplicate current IDs with
+stale legacy placement, remain historical state and are not rewritten.
+
+Prompt, assistant, instruction, tool, arbitrary metadata and provider-binding
+content are opaque. **Every instruction blob key/payload remains unchanged**,
+including history-only and unreferenced blobs. Initial/current instruction maps,
+inline instruction entries, reset cutoffs, IDs, parent/fork boundaries, relative
+subpaths, timestamps, migration state, watermarks and non-location events stay as
+recorded. No direct-control event, instruction reset, prefix or baseline replay is
+manufactured. Supported retained placement fields change coherently with current
+placement and existing structured notices; optional tails and gaps remain valid.
+
+`test_v2_move.py` characterizes the changed tool behavior on real SQLite with real
+dirty copied Git checkouts, without native startup. Its continued-tail seam is
+limited to pinned Bus sequence fencing and Moved placement/notice SQL: a retained
+already-reserved event is fenced, then one deterministic later event updates
+mapped placement once without re-projecting imported baseline rows, with archival
+explicitly enabled/disabled. It does not execute native Bus/projectors, instruction
+reset, Bun migration/reopen or claim complete event reconstruction. U28 owns
+actual-binary migration acceptance. Source pin and field authority are the same
+as below, additionally `session-inbox.ts`, `session-message.ts`, `worktree.ts`,
+`workspace/driver.ts` and `session/message-updater.ts`.
+
 ## Other mutation boundary
 
 Schema recognition does not grant mutation admission. Current-v2 indicators
-still explicitly refuse move/repair-move, native and staged prune,
+still explicitly refuse native and staged prune,
 vacuum-only, and cleanup preview/candidate installation. Cleanup uses
 `v2_cleanup_unsupported`; other operations provide a bounded v2-not-supported
 refusal. Existing retained installation recovery/rollback remains byte-evidence
-based; no new v2 recovery capability is claimed. U36/U37/U27 own those ports.
+based; no new v2 recovery capability is claimed. U37/U27 own those ports. U26
+transfer remains placement-preserving and refuses relocation/mixed-family conversion.
 
 ## Fixture/source provenance and verification
 
@@ -284,3 +386,20 @@ Final receipts are under `/tmp/opencode-db-v1/u26/runs/hc26full01`,
 `hc26compile01` and `hc26wheel01`; failed iterations remain in the unit handbacks.
 These source/installed transfer observations do not establish native migration,
 private-data acceptance, release qualification or live adoption.
+
+U36 authoritative acceptance passed **303 tests** with default warnings and
+compiled **47 Python files** outside the checkout. SQLite `ResourceWarning`
+output remains recorded. Nine review lenses and independent validation found
+one cross-Project pending-move gap when archived enqueue events are absent;
+proof-first move/repair regressions now establish refusal before persistent DML,
+including controls introduced after preview. A capture-local KV index removes
+repeated binding-twin scans without changing capture or repair semantics.
+
+Actual offline wheel installation passed v1/v2 CLI move and repair with real
+dirty copied Git fixtures, confirmation refusal, safe output and checkout-byte
+preservation. Measured wheel `opencode_db-0.1.0-py3-none-any.whl` has SHA-256
+`26765cafa9a6cfbcbb97758a1ddfa5e35b3f9662c11184239eab9d48de12c5f4`.
+Receipts are under `/tmp/opencode-db-v1/u36/runs/hc36full01`, `hc36compile01`
+and `hc36wheel01`. Source-backed optional-tail characterization remains distinct
+from actual native replay/migration; later cleanup, pruning and adoption gates
+are not established by these move observations.

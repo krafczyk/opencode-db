@@ -385,7 +385,8 @@ already exist with the same worktrees; their metadata is never changed. Session
 and shared-table column/FK signatures and migration-ID sets must match exactly.
 Nonempty retained legacy payload requires the target's own completed migration
 marker; transfer does not mint migration completion. Different placement and
-mixed-family conversion refuse. This does not port v2 move/repair-move.
+mixed-family conversion refuse. Structured move/repair-move has separate admission
+and is documented below; transfer never acquires relocation authority.
 
 Archive validation runs in one consistent read transaction. The target uses one
 `BEGIN IMMEDIATE` transaction from validation through replacement, with deferred
@@ -453,6 +454,18 @@ worktree, sandbox, project-directory, session-directory, and non-null
 workspace-directory fields. Historical messages, prompts, tools, output, and
 other free-form content are not rewritten.
 
+Current-v2 move has separate schema/field admission from transfer. Its exact
+supported/refused mapping is defined in
+[Structured move and repair-move](schema-support.md#structured-move-and-repair-move-u36).
+It updates authoritative `session_v2` placement, Project location fields,
+project-directory/worktree registrations, exact-location directory bindings and
+only source-defined structured baseline/pending/event locations. Retained legacy
+rows, relative subpaths, history text, opaque metadata values and instruction
+blob keys/payloads remain unchanged. Non-null provider-owned workspace bindings
+and ambiguous cross-Project facts refuse. It never executes a live direct-control
+action or resets instructions. Projections/watermarks/optional event tails retain
+their identities and sequence reservations; no event prefix or replay is invented.
+
 Application uses a 10-second writer transaction deadline by default.
 `--application-timeout-seconds` accepts finite positive seconds up to 86,400
 and overrides only that post-confirmation deadline. SQLite writer-lock
@@ -508,6 +521,21 @@ never copies, moves, removes, or changes source or target project checkout
 entries or contents. It leaves timestamps, free-form history, and unrelated
 projects unchanged. Accessing the retained source family after repair can
 register it again.
+
+For current v2, compatible source `worktree` twins require matching strategy;
+source exact-location binding twins require the same Project/root after both
+explicit root mappings. Compatible source twins drop and retain the target row,
+rebasing only its root if contaminated and preserving timestamps; otherwise the
+repair refuses. V2 freshness also binds the
+selected non-FK baseline/tail/blob/ancestor dependencies. Preflight checks all
+targets before persistent DML. All structured updates/drops and final reference
+checks share the writer transaction and rollback on interruption or late failure.
+Both v2 move and repair capture bounded foreign current-session `move` controls
+from `session_inbox`/`session_pending` as freshness observations. A declared
+payload destination naming the selected Project refuses before persistent DML,
+even without a retained enqueue event, including when inserted after preview.
+Foreign rows are never rewritten; other control types and opaque strings do not
+authorize destination mapping. Operator-arranged quiescence remains required.
 
 ## Target and identities
 

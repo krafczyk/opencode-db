@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from .schema import SchemaError, refuse_v2_mutation
+from .schema import SchemaError, detect_schema, refuse_v2_mutation
 
 
 def validate_schema(
@@ -21,13 +21,15 @@ def validate_schema(
     max_scalar_bytes: int,
     check_deadline: Callable[[], None],
 ) -> tuple[tuple[str, str, str, str | None], ...]:
-    """Return a bounded legacy move fingerprint; refuse unported v2 mutations.
+    """Return a bounded move fingerprint with separate legacy/current admission.
 
     ``connection`` and bounded callbacks supply read-only metadata access.
     Raises ``move_error`` for unsupported layouts or bounds; performs no writes.
     """
+    v2 = connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_v2'").fetchone() is not None
     try:
-        refuse_v2_mutation(connection)
+        if not v2:
+            refuse_v2_mutation(connection)
     except SchemaError as error:
         raise move_error(str(error)) from error
     objects = connection.execute(
@@ -54,6 +56,11 @@ def validate_schema(
             raise move_error("move schema fingerprint limit exceeded")
         fingerprint.append((row[0], row[1], row[2], row[3]))
     tables = {name for object_type, name, _table, _sql in fingerprint if object_type == "table"}
+    if v2:
+        try:
+            detect_schema(connection)
+        except SchemaError as error:
+            raise move_error(str(error)) from error
     required = {
         "project": (("id", "TEXT", True), ("worktree", "TEXT", True), ("sandboxes", "TEXT", True)),
         "project_directory": (
@@ -66,6 +73,35 @@ def validate_schema(
         "session": (("id", "TEXT", True), ("project_id", "TEXT", True), ("directory", "TEXT", True)),
         "workspace": (("id", "TEXT", True), ("project_id", "TEXT", True), ("directory", "TEXT", False)),
     }
+    if v2:
+        required.pop("session")
+        required.pop("workspace")
+        required["session_v2"] = (("id", "TEXT", True), ("project_id", "TEXT", True), ("directory", "TEXT", True))
+        required["worktree"] = (("project_id", "TEXT", True), ("directory", "TEXT", True), ("strategy", "TEXT", False), ("time_created", "INTEGER", True))
+        closed = {
+            "project": set("id worktree vcs name icon_url icon_url_override icon_color time_created time_updated time_initialized time_active sandboxes commands".split()),
+            "project_directory": set("project_id directory type strategy time_created".split()),
+            "worktree": set("project_id directory strategy time_created".split()),
+        }
+        for table, names in closed.items():
+            if set(_table_columns(connection, table, move_error, quote, max_schema_objects, check_deadline)) != names:
+                raise move_error("move v2 location schema is unsupported")
+        for table, expected in (("kv", ("key",)), ("event", ("id",)),
+                                ("session_message", ("id",)), ("session_inbox", ("id",)),
+                                ("session_pending", ("id",)), ("workspace", ("id",))):
+            metadata = _table_columns(connection, table, move_error, quote, max_schema_objects, check_deadline)
+            keys = tuple(name for name, value in sorted(metadata.items(), key=lambda item: item[1][2]) if value[2])
+            if keys != expected:
+                raise move_error("move v2 structured primary key is incompatible")
+        for table, rewritten in (("kv", {"key", "value"}), ("event", {"data"}),
+                                 ("session_message", {"data"}), ("session_inbox", {"payload"}),
+                                 ("session_pending", {"data"})):
+            for index in connection.execute(f"PRAGMA index_list({quote(table)})"):
+                check_deadline()
+                if index[2] and index[3] != "pk":
+                    names = {row[2] for row in connection.execute(f"PRAGMA index_info({quote(index[1])})")}
+                    if None in names or names & rewritten:
+                        raise move_error("move v2 schema has unfamiliar unique structured index")
     if not set(required) <= tables:
         raise move_error("move schema is incomplete")
     primary_keys = {
@@ -73,6 +109,8 @@ def validate_schema(
         "project_directory": ("project_id", "directory"),
         "session": ("id",),
         "workspace": ("id",),
+        "session_v2": ("id",),
+        "worktree": ("project_id", "directory"),
     }
     for table, columns in required.items():
         check_deadline()
@@ -92,7 +130,7 @@ def validate_schema(
     if any(object_type == "trigger" and table in required for object_type, _name, table, _sql in fingerprint):
         raise move_error("move schema has side-effecting triggers")
     _refuse_inbound_location_references(connection, tables, move_error, quote, max_schema_objects, check_deadline)
-    for table in tables - set(required):
+    for table in tables - set(required) - ({"session"} if v2 else set()):
         check_deadline()
         columns = _table_columns(connection, table, move_error, quote, max_schema_objects, check_deadline)
         if {"project_id", "directory"} <= set(columns):
@@ -149,7 +187,7 @@ def _refuse_location_indexes(
             if len(names) >= maximum or len(column) <= 2 or not isinstance(column[2], str):
                 raise move_error("move schema is malformed")
             names.append(column[2])
-        expected_primary = table == "project_directory" and index[3] == "pk" and tuple(names) == ("project_id", "directory")
+        expected_primary = table in {"project_directory", "worktree"} and index[3] == "pk" and tuple(names) == ("project_id", "directory")
         rewritten = {"worktree", "sandboxes"} if table == "project" else {"directory"}
         if rewritten.intersection(names) and not expected_primary:
             raise move_error("move schema has unfamiliar unique location index")
@@ -192,6 +230,11 @@ def _refuse_inbound_location_references(
         "session": {"directory"},
         "workspace": {"directory"},
     }
+    if "session_v2" in tables:
+        affected.update({"session_v2": {"directory"}, "worktree": {"directory"},
+                         "kv": {"key", "value"}, "event": {"data"},
+                         "session_message": {"data"}, "session_inbox": {"payload"},
+                         "session_pending": {"data"}})
     for table in tables:
         foreign_key_count = 0
         for row in connection.execute(f"PRAGMA foreign_key_list({quote(table)})"):

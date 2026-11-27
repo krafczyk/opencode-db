@@ -18,8 +18,9 @@ import stat
 import sys
 import time
 from collections.abc import Callable
+from typing import NotRequired, TypedDict
 
-from . import move_git, move_schema
+from . import move_git, move_schema, move_v2
 
 
 MAX_SCHEMA_OBJECTS = 1_024
@@ -75,6 +76,16 @@ _ROW_LOCATION_CATEGORIES = {
     "session": "session.directory",
     "workspace": "workspace.directory",
 }
+_ROW_LOCATION_CATEGORIES.update(move_v2.CATEGORIES)
+
+
+class _ProjectCapture(TypedDict):
+    """Internal project scalars plus optional private current-v2 evidence."""
+
+    id: str
+    worktree: str
+    sandboxes: str
+    v2: NotRequired[move_v2.Capture]
 
 
 class MoveError(RuntimeError):
@@ -176,7 +187,9 @@ class CapturedState:
     stores the selected project's location-bearing scalars; and ``rows`` retains
     every selected project-directory, session, and workspace row, including null
     workspace directories. The value is immutable evidence used to reject a
-    changed preview before any location updates.
+    changed preview before any location updates. ``v2`` optionally binds exact
+    structured fields and bounded non-FK dependency evidence for current v2;
+    its private payload is omitted from representations.
     """
 
     schema_fingerprint: tuple[tuple[str, str, str, str | None], ...]
@@ -184,6 +197,7 @@ class CapturedState:
     worktree: str
     sandboxes: str
     rows: tuple[CapturedRow, ...]
+    v2: move_v2.Capture | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -240,6 +254,11 @@ def plan_sibling_move(
     SQLite, filesystem, Git availability, cap, timeout, or interruption failures.
     It opens SQLite read-only in exactly one explicit read transaction and never
     writes rows, changes filesystem content, or contacts a remote.
+
+    Current v2 captures authoritative ``session_v2`` placement, registrations,
+    exact-location bindings and source-defined structured baseline/event fields.
+    Referenced history/blobs remain opaque freshness evidence. Provider-bound
+    workspaces, cross-project placement facts and unknown mappings refuse.
     """
     database = _existing_database(request.database)
     target_main = _absolute_value(request.target_project_dir, "target project directory")
@@ -250,13 +269,15 @@ def plan_sibling_move(
         connection.execute("BEGIN")
         fingerprint = _validate_schema(connection)
         project, rows = _capture_project(connection, project_id, progress=progress)
-        state = CapturedState(fingerprint, project_id, project["worktree"], project["sandboxes"], rows)
+        state = CapturedState(fingerprint, project_id, project["worktree"], project["sandboxes"], rows, project.get("v2"))
         mappings = _build_mappings(
             state,
             target_main,
             deadline=time.monotonic() + REVALIDATION_TIMEOUT_SECONDS,
             progress=progress,
         )
+        if state.v2 is not None:
+            move_v2.prepare(connection, state, mappings, repair=False)
         return ReviewedMovePlan(request, state, mappings)
     except (sqlite3.Error, OSError, ValueError, TypeError) as error:
         raise MoveOperationalError("move planning could not read the database") from error
@@ -284,8 +305,11 @@ def apply_sibling_move(
     :data:`WRITER_TRANSACTION_TIMEOUT_SECONDS`. Raises
     :class:`MoveOperationalError` if SQLite cannot acquire its
     bounded writer lock or perform the transaction. The function writes only the
-    selected project's worktree, sandbox JSON, project-directory keys, session
-    directories, and non-null workspace directories. It neither rewrites
+    selected project's worktree, sandbox JSON, project-directory keys, and legacy
+    session/non-null workspace directories. On current v2 it instead updates
+    authoritative session directories, worktree keys, exact-location KV keys/roots
+    and only documented structured projection/pending/event location fields.
+    It neither rewrites
     historical/free-form data nor changes source or target project checkout
     entries or contents. SQLite may perform normal writes to the selected
     database and its SQLite-managed standard sidecars.
@@ -320,6 +344,13 @@ def apply_sibling_move(
         _report_progress(progress, "revalidation", 0, 1, False)
         current, mappings = _revalidate_reviewed_plan(connection, reviewed, deadline)
         _report_progress(progress, "revalidation", 1, 1, True)
+        if current.v2 is not None:
+            move_v2.apply(connection, current, mappings, repair=False, deadline=deadline, progress=progress)
+            _validate_database_health(connection, deadline)
+            _after_move_update_group("pre_commit")
+            _check_transaction_deadline(deadline)
+            connection.commit()
+            return
         targets = _mapping_targets(mappings, deadline)
         _report_progress(progress, "update groups", 0, 5, False)
         _apply_project_locations(connection, current, targets, deadline)
@@ -442,6 +473,7 @@ def _revalidate_reviewed_plan(
         project["worktree"],
         project["sandboxes"],
         rows,
+        project.get("v2"),
     )
     if current != reviewed.captured_state:
         raise MoveError("move preview is stale: selected database state changed")
@@ -580,7 +612,7 @@ def _verify_applied_locations(
     expected_project = (targets[("project.worktree", (state.project_id,))], json.dumps(expected_sandboxes))
     if next(project, None) != expected_project or next(project, None) is not None:
         raise MoveError("move project post-update validation failed")
-    for table in _ROW_LOCATION_CATEGORIES:
+    for table in ("project_directory", "session", "workspace"):
         category = _ROW_LOCATION_CATEGORIES[table]
         expected: list[CapturedRow] = []
         for row in state.rows:
@@ -657,12 +689,14 @@ def _capture_project(
     *,
     progress: Callable[[str, int | None, int | None, bool], None] | None = None,
     deadline: float | None = None,
-) -> tuple[dict[str, str], tuple[CapturedRow, ...]]:
+) -> tuple[_ProjectCapture, tuple[CapturedRow, ...]]:
     """Capture exactly one selected project and every supported location-bearing row.
 
     ``progress`` receives only aggregate collection counts after their bounded
     totals are known. It does not change the snapshot queries or captured state.
     """
+    if connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_v2'").fetchone():
+        return move_v2.capture(connection, project_id, deadline=deadline, progress=progress)
     row_tables = ("project_directory", "session", "workspace")
     total: int | None = None
     if progress is not None:

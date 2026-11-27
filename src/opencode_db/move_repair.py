@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 
-from . import move
+from . import move, move_v2
 from .move import (
     CapturedRow,
     CapturedState,
@@ -103,6 +103,9 @@ def plan_move_repair(request: MoveRepairRequest) -> ReviewedMoveRepairPlan:
     for malformed, ambiguous, conflicting, or ineligible state and
     :class:`MoveOperationalError` for bounded local read failures. Planning
     opens SQLite read-only and never changes database or filesystem content.
+    Current v2 additionally captures worktree and exact-location binding twins,
+    structured baseline/event fields and non-FK freshness evidence. Opaque
+    provider-bound workspace relocation and ambiguous cross-project facts refuse.
     """
     database = move._existing_database(request.database)
     project_id = move._identifier(request.project_id, "project ID")
@@ -119,6 +122,8 @@ def plan_move_repair(request: MoveRepairRequest) -> ReviewedMoveRepairPlan:
             target_main,
             deadline=time.monotonic() + move.REVALIDATION_TIMEOUT_SECONDS,
         )
+        if state.v2 is not None:
+            move_v2.prepare(connection, state, mappings, repair=True)
         return ReviewedMoveRepairPlan(request, state, mappings)
     except MoveError:
         raise
@@ -143,7 +148,11 @@ def apply_move_repair(
     :class:`MoveOperationalError` for bounded SQLite or filesystem failures.
     The function updates only the selected project's sandbox JSON,
     project-directory rows, session directories, and non-null workspace
-    directories; it never modifies checkout contents or free-form history.
+    directories on legacy layouts. Current v2 instead repairs authoritative
+    session directories, compatible worktree/binding twins and documented
+    structured baseline/pending/event locations. It preserves blob keys/values,
+    watermarks, timestamps, retained legacy state and all free-form history.
+    It never modifies checkout contents.
     """
     if not isinstance(reviewed, ReviewedMoveRepairPlan):
         raise MoveError("move repair reviewed plan is malformed")
@@ -186,6 +195,13 @@ def apply_move_repair(
         )
         if mappings != reviewed.mappings:
             raise MoveError("move repair preview is stale: directory or Git evidence changed")
+        if current.v2 is not None:
+            move_v2.apply(connection, current, mappings, repair=True, deadline=deadline)
+            move._validate_database_health(connection, deadline)
+            move._after_move_update_group("pre_commit")
+            move._check_transaction_deadline(deadline)
+            connection.commit()
+            return
         expected = _expected_state(current, mappings)
         _apply_project_sandboxes(connection, current, expected, deadline)
         _apply_project_directories(connection, current, mappings, deadline)
@@ -234,7 +250,7 @@ def _capture_selected_state(
 ) -> CapturedState:
     """Capture selected rows while reusing an already validated schema fingerprint."""
     project, rows = move._capture_project(connection, project_id, deadline=deadline)
-    return CapturedState(fingerprint, project_id, project["worktree"], project["sandboxes"], rows)
+    return CapturedState(fingerprint, project_id, project["worktree"], project["sandboxes"], rows, project.get("v2"))
 
 
 def _build_repair_mappings(
@@ -259,7 +275,7 @@ def _build_repair_mappings(
         raise MoveError("move repair sandbox list contains duplicates")
     target_sandboxes = {path for path in sandboxes if os.path.dirname(path) == target_parent}
     project_directories = {
-        row.directory: row for row in state.rows if row.table == "project_directory" and row.directory is not None
+        (row.table, row.directory): row for row in state.rows if row.table in {"project_directory", "worktree"} and row.directory is not None
     }
     memberships: dict[str, list[RepairMembership]] = {}
 
@@ -275,6 +291,10 @@ def _build_repair_mappings(
             RepairMembership("project.sandbox", (state.project_id, str(index)), action)
         )
 
+    kv_records = (
+        {record.value('key'): record for record in state.v2.records if record.table == 'kv'}
+        if state.v2 is not None else {}
+    )
     for row in state.rows:
         _check_deadline(deadline)
         if row.directory is None:
@@ -285,12 +305,14 @@ def _build_repair_mappings(
             continue
         target = os.path.join(target_parent, os.path.basename(row.directory))
         action = "rebase"
-        if row.table == "project_directory":
-            target_row = project_directories.get(target)
+        if row.table in {"project_directory", "worktree"}:
+            target_row = project_directories.get((row.table, target))
             if target_row is not None:
-                if row.payload[:2] != target_row.payload[:2]:
+                if row.payload[:-1] != target_row.payload[:-1]:
                     raise MoveError("move repair project-directory row has a conflicting target")
                 action = "drop"
+        if state.v2 is not None:
+            action = move_v2.repair_action(kv_records, row, target, action, source_parent, target_parent)
         memberships.setdefault(row.directory, []).append(
             RepairMembership(category, row.identity, action)
         )

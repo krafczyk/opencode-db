@@ -1635,6 +1635,17 @@ def _help_text(values: Sequence[str]) -> str:
         "cleanup prune-backup": "opencode-db cleanup prune-backup [--database ABSOLUTE_PATH] --snapshot ID [--json]",
     }
     details = {
+        "mv": (
+            "Legacy and current-v2 sibling moves change only supported structured location metadata.\n"
+            "Current v2 uses session_v2, worktree registrations, exact-location bindings and structured event fields.\n"
+            "Provider-bound workspace relocation and ambiguous cross-project facts refuse.\n"
+            "Copy both checkout families first; stop OpenCode. Preview, Git evidence and freshness checks always apply."
+        ),
+        "repair-move": (
+            "Repair a completed legacy/current-v2 sibling move after source re-registration.\n"
+            "Compatible registration/binding twins are dropped; conflicting twins refuse.\n"
+            "Only reviewed structured fields change atomically; history, blobs and checkout bytes are preserved."
+        ),
         "export": (
             "Legacy archives retain target-remapping support. Current-v2 archives preserve\n"
             "Project/placement, ancestor and instruction dependencies, projections and optional event tails.\n"
