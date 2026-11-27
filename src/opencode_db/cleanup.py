@@ -35,7 +35,8 @@ from .artifacts import (
 )
 from .model import AcceptedSnapshot, Check, CleanupOutcome, Validation
 from .preview_state import checkpoint_files, open_checkpoint
-from .schema import SchemaError, refuse_v2_mutation
+from .schema import SchemaError
+from .cleanup_schema import validate_cleanup_schema
 from .target import (
     TargetEnvironment,
     TargetError,
@@ -128,13 +129,18 @@ def clean_snapshot(
     :class:`CleanupOutcome` classified ``complete``, ``uncertain``, or invalid.
     Raises no SQLite error to callers: malformed inputs and recovery failures
     become non-installable outcomes. The function rehashes retained inputs,
-    explicitly refuses current-v2 candidates as ``v2_cleanup_unsupported``,
+    admits current-v2 only with known schema and complete reference ownership,
+    otherwise returning ``cleanup_schema_unsupported``,
     writes SQLite only in scratch, and persists a private candidate/report only
     after all validation and digest checks pass. Completed stages are fsynced in
     registered scratch and rehashed before resumption. Timeout, interruption and
     recoverable I/O failures retain scratch and return a resumable operational
     outcome. Invalid evidence is refused; simultaneous resume/abort is excluded
     by a nonblocking operation lock. Active source paths are never opened.
+    Reused current-v2 reports and validated checkpoints must match the candidate's
+    authoritative recent-session summary or return ``preview_checkpoint_invalid``
+    without a preview. Stale evidence is retained unchanged; a fresh preview is
+    required. Absent v2 titles render as empty strings, without changing SQLite.
     """
     try:
         with preview_operation_lock(snapshot_dir):
@@ -191,7 +197,8 @@ def _clean_snapshot(
             retained, report_path, report, report_digest = existing
             connection = sqlite3.connect(f"{retained.as_uri()}?mode=ro&immutable=1", uri=True)
             try:
-                _require_legacy_cleanup(connection)
+                session_table = _require_cleanup_schema(connection, started, deadline_seconds)
+                _require_current_session_preview(connection, session_table, report["preview"])
             finally:
                 connection.close()
             validation = Validation(**{key: Check(value) for key, value in report["validation"].items()})
@@ -240,7 +247,7 @@ def _clean_snapshot(
             try:
                 _set_deadline_handler(source, started, deadline_seconds)
                 _check_deadline(started, deadline_seconds)
-                _require_legacy_cleanup(source)
+                _require_cleanup_schema(source, started, deadline_seconds)
                 passive_checkpoint = _checkpoint(source, "PASSIVE", hooks)
                 _check_deadline(started, deadline_seconds)
                 truncate_checkpoint = _checkpoint(source, "TRUNCATE", hooks)
@@ -263,7 +270,7 @@ def _clean_snapshot(
             _remove_scratch_files(workdir, "candidate.sqlite")
             source = sqlite3.connect(f"{scratch_main.as_uri()}?mode=ro&immutable=1", uri=True)
             try:
-                _require_legacy_cleanup(source)
+                _require_cleanup_schema(source, started, deadline_seconds)
                 if hooks and hooks.before_backup:
                     hooks.before_backup(candidate)
                 _backup(source, candidate, started, deadline_seconds)
@@ -279,7 +286,9 @@ def _clean_snapshot(
         )
         connection = sqlite3.connect(f"{candidate.as_uri()}?mode=ro&immutable=1", uri=True)
         try:
-            _require_legacy_cleanup(connection)
+            session_table = _require_cleanup_schema(connection, started, deadline_seconds)
+            if checkpoint_state.reached("validated"):
+                _require_current_session_preview(connection, session_table, checkpoint_state.value["preview"])
         finally:
             connection.close()
 
@@ -597,7 +606,7 @@ def _validate_candidate(
         try:
             _set_deadline_handler(connection, started, deadline_seconds)
             _check_deadline(started, deadline_seconds)
-            _require_legacy_cleanup(connection)
+            session_table = _require_cleanup_schema(connection, started, deadline_seconds)
             if progress:
                 progress("reusing integrity check" if completed and completed.integrity == Check.PASS else "checking integrity")
             integrity_rows = [("ok",)] if completed and completed.integrity == Check.PASS else connection.execute("PRAGMA integrity_check").fetchall()
@@ -610,7 +619,7 @@ def _validate_candidate(
             foreign_keys = Check.PASS if foreign_key_rows == [] else Check.FAIL
             if integrity == Check.PASS and foreign_keys == Check.PASS and checked and not (completed and completed.foreign_keys == Check.PASS):
                 checked("foreign_keys")
-            preview = _preview(connection, integrity_rows, foreign_key_rows)
+            preview = _preview(connection, integrity_rows, foreign_key_rows, session_table)
         finally:
             connection.close()
         if hooks and hooks.before_reopen:
@@ -632,7 +641,7 @@ def _validate_candidate(
             else Check.FAIL
         )
     except (CleanupError, sqlite3.Error, OSError) as error:
-        if isinstance(error, OSError) or isinstance(error, CleanupError) and error.code in {"deadline_exceeded", "v2_cleanup_unsupported"} or storage_failure(error, candidate.parent):
+        if isinstance(error, OSError) or isinstance(error, CleanupError) and error.code in {"deadline_exceeded", "cleanup_schema_unsupported"} or storage_failure(error, candidate.parent):
             raise
         _check_deadline(started, deadline_seconds)
     return (
@@ -645,6 +654,7 @@ def _preview(
     connection: sqlite3.Connection,
     integrity_rows: list[tuple[object, ...]],
     foreign_key_rows: list[tuple[object, ...]],
+    session_table: str = "session",
 ) -> dict[str, object]:
     """Build a fixed-size preview from known OpenCode fields and check outcomes.
 
@@ -669,7 +679,7 @@ def _preview(
                 table_counts[table] = table_counts.get(table, 0) + issues
     return {
         "projects": _projects(connection),
-        "recent_sessions": _recent_sessions(connection),
+        "recent_sessions": _recent_sessions(connection, session_table),
         "table_issue_counts": dict(sorted(table_counts.items())),
         "database_issue_count": database_issue_count,
     }
@@ -705,20 +715,23 @@ def _projects(connection: sqlite3.Connection) -> list[dict[str, object]] | str:
     return projects
 
 
-def _recent_sessions(connection: sqlite3.Connection) -> list[dict[str, object]] | str:
+def _recent_sessions(connection: sqlite3.Connection, table: str = "session") -> list[dict[str, object]] | str:
     """Return the four latest OpenCode session identities or ``"unavailable"``.
 
     Parameters: ``connection`` is an open scratch candidate. Returns the four
-    greatest ``time_updated`` non-archived sessions when ``time_archived`` is
+    greatest ``time_updated`` non-archived sessions from the admitted authoritative
+    ``table`` (legacy ``session`` or current ``session_v2``) when ``time_archived`` is
     present; older compatible schemas fall back to the four greatest sessions.
+    Absent current-v2 titles become empty strings only in this summary; legacy
+    non-string titles and other malformed identity fields remain omitted.
     Query failures and missing required columns return ``"unavailable"`` only
     for the session summary.
     """
     required = {"id", "title", "project_id", "time_updated"}
-    if not _has_columns(connection, "session", required):
+    if not _has_columns(connection, table, required):
         return "unavailable"
-    columns = _columns(connection, "session")
-    query = "SELECT id, title, project_id, time_updated FROM session"
+    columns = _columns(connection, table)
+    query = f'SELECT id, title, project_id, time_updated FROM "{table}"'
     if "time_archived" in columns:
         query += " WHERE time_archived IS NULL"
     query += " ORDER BY time_updated DESC, id ASC LIMIT 4"
@@ -728,6 +741,8 @@ def _recent_sessions(connection: sqlite3.Connection) -> list[dict[str, object]] 
         return "unavailable"
     sessions: list[dict[str, object]] = []
     for session_id, title, project_id, updated in rows:
+        if table == "session_v2" and title is None:
+            title = ""
         if (
             not isinstance(session_id, str)
             or not isinstance(title, str)
@@ -746,6 +761,17 @@ def _recent_sessions(connection: sqlite3.Connection) -> list[dict[str, object]] 
     return sessions
 
 
+def _require_current_session_preview(
+    connection: sqlite3.Connection, session_table: str, preview: object,
+) -> None:
+    """Refuse stale v2 summaries without rewriting reports or saved checkpoints."""
+    if session_table == "session_v2" and (
+        not isinstance(preview, dict)
+        or preview.get("recent_sessions") != _recent_sessions(connection, session_table)
+    ):
+        raise CleanupError("preview_checkpoint_invalid")
+
+
 def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     """Return recognized columns for one safe schema table without row access."""
     try:
@@ -758,12 +784,13 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
         return set()
 
 
-def _require_legacy_cleanup(connection: sqlite3.Connection) -> None:
-    """Keep schema recognition from admitting unported v2 cleanup candidates."""
+def _require_cleanup_schema(connection: sqlite3.Connection, started: float, seconds: int) -> str:
+    """Admit cleanup independently of read-only detection within its finite budget."""
+    _set_deadline_handler(connection, started, seconds)
     try:
-        refuse_v2_mutation(connection)
+        return validate_cleanup_schema(connection, check_deadline=lambda: _check_deadline(started, seconds))
     except SchemaError as error:
-        raise CleanupError("v2_cleanup_unsupported") from error
+        raise CleanupError("cleanup_schema_unsupported") from error
 
 
 def _has_columns(

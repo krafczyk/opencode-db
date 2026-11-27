@@ -218,7 +218,7 @@ class V2SchemaTests(unittest.TestCase):
             self.assertNotIn("directory: /after", text)
             self.assertEqual(writer.execute("SELECT directory FROM session_v2").fetchone(), ("/after",))
 
-    def test_cleanup_refuses_v2_candidate_and_preserves_source(self):
+    def test_cleanup_admits_known_v2_candidate_and_preserves_source(self):
         root = self.path.parent
         before = self.path.read_bytes()
         environment = TargetEnvironment(
@@ -228,11 +228,12 @@ class V2SchemaTests(unittest.TestCase):
         captured = capture_source_set(str(self.path), scratch_dir=str(root / "scratch"), environment=environment)
         self.assertTrue(captured.accepted)
         outcome = clean_snapshot(captured.snapshot_dir, scratch_dir=str(root / "scratch"), environment=environment)
-        self.assertFalse(outcome.installable)
-        self.assertEqual(outcome.diagnostic_code, "v2_cleanup_unsupported")
+        self.assertTrue(outcome.installable, outcome)
+        self.assertEqual(outcome.preview["recent_sessions"][0]["title"], "Current")
+        self.assertEqual(outcome.preview["recent_sessions"][0]["project_id"], "new")
         self.assertEqual(self.path.read_bytes(), before)
 
-    def test_preexisting_v2_cleanup_candidate_cannot_be_installed(self):
+    def test_preexisting_v2_candidate_with_missing_references_cannot_be_installed(self):
         from opencode_db.artifacts import select_candidate
         from opencode_db.install import install_candidate
         root = self.path.parent
@@ -240,15 +241,18 @@ class V2SchemaTests(unittest.TestCase):
             mountinfo_reader=lambda: f"36 25 0:32 / {root} rw - ext4 /dev/test rw\n",
             storage_probe=lambda _: StorageSpace(1 << 30, 10000),
         )
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM instruction_blob WHERE hash='history'")
         captured = capture_source_set(str(self.path), scratch_dir=str(root / "scratch"), environment=environment)
-        # Simulate an artifact made by the pre-U25 generic SQLite cleanup path.
-        with patch("opencode_db.cleanup._require_legacy_cleanup"):
+        # Simulate a pre-U25 generic cleanup receipt; install must independently
+        # require complete v2 references even when SQL integrity and FKs pass.
+        with patch("opencode_db.cleanup._require_cleanup_schema", return_value="session_v2"):
             previous = clean_snapshot(captured.snapshot_dir, scratch_dir=str(root / "scratch"), environment=environment)
         self.assertTrue(previous.installable)
         selected = select_candidate(str(self.path), previous.candidate_id)
         before = self.path.read_bytes()
         installed = install_candidate(str(self.path), selected, scratch_dir=str(root / "scratch"), environment=environment)
-        self.assertEqual(installed.code, "v2_cleanup_unsupported")
+        self.assertEqual(installed.code, "cleanup_schema_unsupported")
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_source_backed_v1_and_transitional_families_keep_legacy_views(self):

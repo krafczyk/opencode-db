@@ -1,4 +1,4 @@
-# Schema, dependency inventory, transfer, move and prune support (U25–U26, U36–U37)
+# Schema, dependency inventory, transfer, move, prune and cleanup support (U25–U27, U36–U37)
 
 This is the standalone tool's R18–R19 schema boundary. It does not change native
 OpenCode validation or constitute actual-binary migration/adoption evidence.
@@ -317,7 +317,7 @@ OpenCode, discover processes, run migration/replay or coordinate shutdown.
 
 The internal `prune_v2` adapter reuses this module's ownership/ancestor/estimate
 inventory but owns **separate prune admission**. Legacy transfer's validator and
-the cleanup/install guards are unchanged. Current-v2 identity, Project scope and
+cleanup/install have their own admission. Current-v2 identity, Project scope and
 timestamps come only from `session_v2`; stale legacy duplicates are historical.
 Count and time semantics, confirmation, candidate/ID bounds, per-phase deadlines,
 foreign-key enforcement, under-lock freshness, atomic rollback and independent
@@ -370,17 +370,82 @@ This establishes the changed tool boundary, not native startup/replay/migration
 or private-data acceptance. Authoritative installed-wheel acceptance is recorded
 below separately from these source fixtures.
 
+## Copy-first cleanup and installation (U27)
+
+`cleanup.clean_snapshot(snapshot_dir, scratch_dir=..., deadline_seconds=...,
+environment=..., hooks=..., progress=...)` now supports recognized current-v2
+snapshots as well as the existing legacy/generic SQLite path. It returns the
+existing `CleanupOutcome` classes and finite-budget resumable outcomes. Unknown
+or incomplete v2 schema/reference ownership returns a non-installable outcome
+with `cleanup_schema_unsupported`. It never opens captured active/retained source
+paths through SQLite: all recovery, checkpoint, backup and validation occur on
+admitted scratch, with captured SHM retained only as evidence. Registered
+standalone candidate receipts may be read immutably when returning a published
+preview. Main/WAL/SHM/journal capture, recorded absences, report schema and
+byte-evidence checkpoint/recovery formats are unchanged.
+
+`cleanup_schema.validate_cleanup_schema(connection, check_deadline=...)` is
+operation-specific read-only admission, not permission derived from detection.
+The caller owns a scratch/candidate connection, SQLite progress handler and finite
+budget callback. It returns `session` for legacy generic compatibility or
+`session_v2` after current-v2 checks; `SchemaError` refuses unsupported ownership,
+while SQLite/deadline failures propagate to the owning cleanup/install classifier.
+It reuses pinned schema detection and the shared reference inventory without
+calculating overlapping per-session size estimates. Complete known current and
+retained historical references are required, including history-only hashes for
+deleted aggregates, parent/fork boundaries, placement bindings/registrations,
+sequence watermarks and recognized aggregate owners. Duplicate-key instruction
+maps/event JSON refuse ambiguity. No complete event prefix is required.
+
+Every table and SQLite value is preserved by backup, including global credential
+and configuration rows, dormant legacy-only rows, unreferenced blobs and unrelated
+tables. Nothing is selected for deletion or rewritten, and no event is replayed
+or synthesized. The bounded session preview uses only authoritative `session_v2`
+rows; private bodies, blobs, metadata and global values do not enter reports.
+Absent v2 titles normalize to empty strings in the preview, without changing
+candidate values or the closed string-only preview schema. Before reusing a
+published receipt or validated checkpoint, cleanup compares its saved
+`recent_sessions` to that admitted candidate's current-v2 summary. A mismatch
+(including a pre-U25 legacy-derived summary) returns non-installable,
+non-resumable `preview_checkpoint_invalid` with no preview. Saved work and all
+retained report bytes/hashes remain unchanged; obtain a current summary through
+a fresh preview, optionally explicitly aborting the old unpublished operation.
+Matching summaries still reuse completed gates and published candidate identities.
+Existing published receipt selection and exact report approval remain independent.
+Source/retained files remain exact bytes; SQLite's recovered candidate need only
+preserve their committed semantic state, not physical page layout or unfinished
+transactions. `complete` still applies only to the captured source set.
+
+`install.install_candidate(...)` independently repeats cleanup admission before
+active mutation, then validates a scratch candidate copy and the installed file.
+The existing public selection/install/status/resume/rollback APIs, exact report
+approval, final source-set freshness checks, private durable per-file move intents
+and complete-set restore checks apply to v2. A preexisting generic receipt alone
+cannot authorize incomplete v2 ownership. Recovery continues to accept only logged
+exact before/after bytes; it does not infer missing state or open original retained
+files in SQLite. An interrupted restore with only the main restored is incomplete
+until every recorded sidecar/absence matches. Exact backup pruning retains all
+nonterminal installation material. Quiescence and restart remain operator-owned.
+
+`test_v2_cleanup.py` exercises real WAL-only commits, full-table/source-set
+preservation, privacy, refusal/uncertainty, existing deterministic checkpoint and
+validation hooks, hard exits between renames, full-set rollback and fresh-process
+CLI preview resume/install on both families. Preview regressions cover real
+legacy-derived published receipts (complete/uncertain), validated checkpoints
+with/without an unregistered partial report, unchanged report/approval evidence,
+and nullable-title newest-four ordering and matching-summary resume.
+Existing generic/v1 cleanup, capture,
+install, preview-resume and CLI suites remain regression coverage. These are
+synthetic SQLite proofs, not actual Bun migration or private-data acceptance.
+
 ## Other mutation boundary
 
 Schema recognition does not grant mutation admission. Current-v2 indicators
-still explicitly refuse staged prune/timestamp catch-up and cleanup
-preview/candidate installation. New v2 staged jobs refuse before allocation and
+still explicitly refuse staged prune/timestamp catch-up. New v2 staged jobs refuse before allocation and
 resumed source-schema checks refuse before legacy selection/cutover. Existing v1
 staged behavior, timestamp-only residual and operator-owned quiescence remain;
-v2 staged parity is not claimed. Cleanup uses
-`v2_cleanup_unsupported`; other operations provide a bounded v2-not-supported
-refusal. Existing retained installation recovery/rollback remains byte-evidence
-based; no new v2 cleanup recovery capability is claimed. U27 owns that port. U26
+v2 staged parity is not claimed. These operations provide a bounded v2-not-supported
+refusal. Cleanup/install/recovery support is scoped separately above. U26
 transfer remains placement-preserving and refuses relocation/mixed-family conversion.
 
 ## Fixture/source provenance and verification
@@ -505,3 +570,25 @@ wheel `opencode_db-0.1.0-py3-none-any.whl` has SHA-256
 Final receipts are under `/tmp/opencode-db-v1/u37/runs/hc37resume-full`,
 `hc37resume-compile` and `hc37resume-wheel-final`. These results do not establish
 native migration, private-data acceptance or later release/adoption gates.
+
+U27 authoritative acceptance passed **337 tests** with default warnings and
+compiled **51 Python files** outside the checkout. Existing SQLite
+`ResourceWarning` output remains recorded. Nine review lenses and independent
+validation identified two preview defects: omitted untitled current sessions and
+legacy-derived summaries reused from earlier generic receipts/checkpoints. Real
+SQLite regressions failed before the fixes and now verify authoritative ordering,
+explicit stale-summary refusal and immutable retained evidence. A proposed stronger
+queued-workspace validator was rejected against native supported behavior and was
+not added. A reuse pass retains exact callback ordering through the shared checked
+iterator; broader cold-path refactors were left outside this unit.
+
+Actual offline wheel installation passed v1/v2 WAL cleanup/install, all-row and
+captured-file preservation, interrupted v2 installation with explicit full-set
+rollback, privacy and exact terminal backup pruning. The initial smoke expected
+success from deliberately incomplete installation status; its expected exit was
+corrected to the existing exit 5 and the failed receipt retained. Measured wheel
+`opencode_db-0.1.0-py3-none-any.whl` has SHA-256
+`3131b22e8dd4db4600594226bab854e2077ce06e7a30f4d4f7df0b80616d4288`.
+Receipts are under `/tmp/opencode-db-v1/u27/runs/hc27-full`, `hc27-compile` and
+`hc27-installed-final`. Actual compiled-Bun migration and coherent v1 restore
+remain U28 evidence; no private-data or live-adoption acceptance is implied.

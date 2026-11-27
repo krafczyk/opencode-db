@@ -123,9 +123,9 @@ intentionally private: protect stdout and do not redirect it to shared logs.
 There is no `--json` inspection mode.
 
 Current v2 supports inspection, estimates, **placement-preserving transfer**,
-bounded structured sibling move/repair-move, and direct session pruning/vacuum
-as described below. Current-v2 **staged pruning/timestamp catch-up** and cleanup
-candidate creation/installation explicitly refuse. Existing v1 mutation and
+bounded structured sibling move/repair-move, direct session pruning/vacuum,
+and copy-first cleanup/installation/recovery as described below. Current-v2
+**staged pruning/timestamp catch-up** explicitly refuses. Existing v1 mutation and
 staged behavior is preserved.
 The tool does not run a migration or start OpenCode.
 
@@ -427,6 +427,27 @@ worktree, an optional credential-redacted origin, the four newest sessions, and
 bounded foreign-key/integrity issue counts. It does not print message bodies,
 prompts, credentials, arbitrary rows, or SQLite error text.
 
+Known current-v2 cleanup validates the pinned schema and known non-FK reference
+closure on copies before offering a candidate. Unknown layouts/event versions,
+incomplete migration state, unknown aggregate ownership and missing current or
+historical instruction/placement/parent dependencies refuse with the bounded
+`cleanup_schema_unsupported` diagnostic. The four-session preview uses
+authoritative `session_v2` identity/placement, not retained legacy duplicates.
+An absent v2 title is displayed as an empty string; the session still occupies
+its place in newest-first order. This does not change stored titles or v1 behavior.
+Legacy generic SQLite cleanup remains supported, including unavailable domain
+summaries when OpenCode tables are absent.
+
+Cleanup preserves **all** database tables through normal SQLite recovery and
+backup: migrated projection baselines, reserved watermarks, optional/gapped event
+tails, current/history-only/unreferenced instruction blobs, inline instructions,
+placement, retained legacy rows, global configuration/credentials and unrelated
+data. It does not prune sessions or replay/rewrite history. SQLite may change the
+physical main-file layout; retained originals and every captured sidecar remain
+byte-exact, including recorded absence. Reports/previews omit private payloads;
+the full candidate and retained snapshot contain private data and stay private.
+This is tool-side SQLite validation, not native migration/reopen acceptance.
+
 Installation is a separate explicit action. Use the exact candidate ID returned
 by preview. A complete candidate needs no extra confirmation:
 
@@ -502,6 +523,19 @@ timeouts, Ctrl-C, and abrupt process termination:
 | Foreign-key check passed | No repeat of that completed check |
 | Candidate validated | Validation receipt and bounded preview reused |
 | Candidate/report published | Same verified candidate returned; no duplicate publication |
+
+For current v2, reuse of a validated checkpoint or published receipt also checks
+its saved recent-session summary against the hash-verified candidate's
+`session_v2` rows. An older generic preview derived from retained legacy rows (or
+one that omitted untitled sessions) can fail this check. The API returns an
+invalid, non-resumable outcome with `preview_checkpoint_invalid`; the CLI reports
+`precondition_refused` (exit 4), without a preview or install action,
+and preserves saved work, candidates, reports and report hashes unchanged.
+Run a fresh `cleanup preview` with the same database/work-store selection for a
+current summary; repeating the refused resume will not refresh it. The exact
+unpublished operation may be explicitly aborted when its saved work is no longer
+needed. Existing published receipts and their exact approval/install provenance
+remain retained; this refusal does not revoke an independently selected receipt.
 
 The operation ID is announced after registration, before the source copy.
 Progress reports the current stage and elapsed time on stderr, automatically

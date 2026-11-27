@@ -241,7 +241,8 @@ This profile remains legacy-only. New current-v2 jobs refuse before allocation;
 resumed source-schema admission also refuses current-v2 indicators. Direct pruning
 admission does not authorize legacy timestamp selection, catch-up or cutover for
 current v2. Existing v1 timestamp residual and operator-owned quiescence below
-remain unchanged; no staged-v2 parity or new cleanup/install admission is claimed.
+remain unchanged; staged-v2 parity is not claimed. Copy-first cleanup has separate
+current-v2 admission below.
 
 The opt-in human-only grammar is:
 
@@ -677,6 +678,19 @@ the recovered view into a fresh candidate, closes it, reopens it, and checks
 that candidate sidecars are absent. The active database and retained source
 snapshot are never writable SQLite inputs.
 
+Legacy generic SQLite cleanup remains supported. Current-v2 indicators require
+separate cleanup admission: pinned schema/version recognition plus complete known
+current/historical reference ownership. Unknown/incomplete schemas, migration
+state, event versions, aggregate owners or missing non-FK dependencies refuse as
+`cleanup_schema_unsupported`, with no candidate offered. The shared read-only
+inventory supplies constraints, not authority for other mutations. See
+[Copy-first cleanup](schema-support.md#copy-first-cleanup-and-installation-u27).
+Backup preserves every table/value, including baseline projections, reserved
+watermarks, optional/gapped event tails, current/history-only/unreferenced blobs,
+inline instructions, placement, globals/credentials, legacy rows and unrelated
+data. It never prunes sessions, rewrites history, synthesizes a prefix or replays
+events. SQLite recovery/layout changes do not change retained source bytes.
+
 The validation object has exactly these fields, each `pass`, `fail`, or
 `not_run`: `integrity`, `foreign_keys`, `checkpoint`, `clean_reopen`, and
 `sidecars_absent`. Reports also record SQLite/library versions, checkpoint
@@ -697,7 +711,11 @@ The optional preview contains only `projects`, `recent_sessions`,
 `table_issue_counts`, and `database_issue_count`. Projects expose `id`, `name`,
 `worktree`, and optional credential-redacted `origin`; sessions expose `id`,
 `title`, `project_id`, and `time_updated`, limited to the four most recently
-updated non-archived sessions. Missing OpenCode tables/columns make the affected
+updated non-archived sessions. Current v2 reads these identities from `session_v2`,
+never stale retained legacy duplicates. Its nullable title becomes `""` in the
+preview only, keeping the existing string-only session fields and newest-four
+ordering. Other malformed fields are still omitted; legacy behavior is unchanged.
+Missing legacy OpenCode tables/columns make the affected
 domain summary `unavailable`, not a generic cleanup failure.
 
 ## Durable preview checkpoints
@@ -760,7 +778,20 @@ the last saved stage. It does not assert whether the operation is still running.
 
 Publication uses the checkpoint's stable candidate ID. A registered receipt is
 rehashed and returned idempotently, including after death between publication
-and scratch cleanup. Exact unpublished partial candidate/report paths can be
+and scratch cleanup, provided its current-v2 recent-session summary still matches
+the admitted candidate. The same comparison applies before reusing an unpublished
+validated checkpoint. Only `recent_sessions` is recomputed for comparison, from
+the hash-verified standalone candidate under the attempt's existing deadline;
+expensive completed validation gates are not repeated. A mismatch returns an
+invalid, non-installable, non-resumable API outcome with
+`preview_checkpoint_invalid`; the CLI maps it to `precondition_refused`, exit 4,
+with no preview or follow-up action. It preserves checkpoint/scratch and retained candidate/report bytes,
+including any unregistered partial report; nothing is republished or refreshed
+in place. A fresh `cleanup preview` is required for a current summary, and explicit
+abort remains available for the exact unpublished operation. This preview-reuse
+refusal neither revokes existing published receipts nor changes independent
+selection, uncertainty approval or installation provenance checks.
+Exact unpublished partial candidate/report paths can otherwise be
 replaced on retry. Resumable report publication uses an exact checkpoint-bound
 temporary name; abort can remove those unpublished paths before dropping scratch.
 Registered candidate/report evidence is preserved. Completed previews remove
@@ -774,6 +805,9 @@ source manifest, candidate hash, report schema, and report hash. An uncertain
 candidate also requires `--approve-uncertain-report` equal to its exact report
 SHA-256. Installation rechecks source identities immediately before intent and
 active moves; a changed source refuses replacement.
+Current-v2 schema/reference admission is independently repeated before mutation,
+including for preexisting generic candidate receipts, and during scratch/active
+validation. This does not change the closed report or durable recovery formats.
 
 The database set cannot be swapped atomically. Before each same-filesystem
 active-path move, the installation log persists the sequence, source and
@@ -788,6 +822,10 @@ Phases are `prepared`, `quarantining`, `promoting`, `validating`, `installed`,
 before/after states. An ambiguous, changed, or missing artifact is retained and
 reported as manual recovery required. `rollback` is explicit, stages immutable
 snapshot copies, and restores only bytes matching the source manifest.
+Restoration succeeds only after all four standard names, including recorded
+absence, match that manifest. Restoring the main while sidecars remain pending is
+`install_incomplete`, never successful main-only recovery. No automatic rollback
+or native OpenCode startup is performed.
 
 Successful installation validates the active database with non-migrating SQLite
 open/checks and leaves the immutable snapshot retained as rollback evidence.

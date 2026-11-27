@@ -37,7 +37,8 @@ from .model import (
     SourceFile,
     Validation,
 )
-from .schema import SchemaError, refuse_v2_mutation
+from .schema import SchemaError
+from .cleanup_schema import validate_cleanup_schema
 from .target import (
     TargetEnvironment,
     TargetError,
@@ -109,8 +110,8 @@ def install_candidate(
     ``approve_uncertain_report`` must equal the report
     digest for uncertain evidence, and the deadline is finite. Returns a
     terminal or incomplete :class:`InstallOutcome`. Before active mutation it
-    refuses on changed evidence or unported current-v2 candidate schemas
-    (``v2_cleanup_unsupported``); after mutation it leaves durable recovery
+    refuses changed evidence or incomplete/unknown current-v2 schema/reference
+    ownership (``cleanup_schema_unsupported``); after mutation it leaves durable recovery
     state. It opens SQLite only for non-migrating candidate and active
     validation and never invokes OpenCode or inspects processes.
     """
@@ -128,9 +129,10 @@ def install_candidate(
         connection = sqlite3.connect(f"{selected.candidate_path.as_uri()}?mode=ro&immutable=1", uri=True)
         try:
             try:
-                refuse_v2_mutation(connection)
+                connection.set_progress_handler(lambda: int(time.monotonic() - started >= deadline_seconds), 1000)
+                validate_cleanup_schema(connection, check_deadline=lambda: _deadline(started, deadline_seconds))
             except SchemaError as error:
-                raise InstallError("v2_cleanup_unsupported") from error
+                raise InstallError("cleanup_schema_unsupported") from error
         finally:
             connection.close()
         target = resolve_target(database)
@@ -678,6 +680,7 @@ def _validate_active(path: Path, started: float, deadline_seconds: int) -> Valid
             connection.set_progress_handler(
                 lambda: int(time.monotonic() - started >= deadline_seconds), 1000
             )
+            validate_cleanup_schema(connection, check_deadline=lambda: _deadline(started, deadline_seconds))
             integrity = (
                 Check.PASS
                 if connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
@@ -705,7 +708,7 @@ def _validate_active(path: Path, started: float, deadline_seconds: int) -> Valid
             )
             else Check.FAIL
         )
-    except (OSError, sqlite3.Error, InstallError) as error:
+    except (OSError, sqlite3.Error, InstallError, SchemaError) as error:
         if storage_failure(error, path.parent):
             raise
         pass
