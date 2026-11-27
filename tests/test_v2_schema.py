@@ -258,6 +258,7 @@ class V2SchemaTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db, db:
             first = session_logical_sizes(db)["s"]
             db.execute("INSERT INTO kv VALUES('mkchad.directory:[\"/new\",null]',?,1,1)", (json.dumps({"projectID": "new", "root": "/new"}),))
+            db.execute("INSERT INTO worktree VALUES('new','/new',NULL,1)")
             db.execute("INSERT INTO kv VALUES('mkchad.instructions-reset:s','10',1,1)")
             db.execute("INSERT INTO event_sequence VALUES('new',0,NULL)")
             db.execute("INSERT INTO event VALUES('evt_project','new',0,1,'worktree.resolved.1',?)", (json.dumps({"projectID": "new", "directory": "/new", "previous": "old"}),))

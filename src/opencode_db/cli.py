@@ -1635,6 +1635,16 @@ def _help_text(values: Sequence[str]) -> str:
         "cleanup prune-backup": "opencode-db cleanup prune-backup [--database ABSOLUTE_PATH] --snapshot ID [--json]",
     }
     details = {
+        "export": (
+            "Legacy archives retain target-remapping support. Current-v2 archives preserve\n"
+            "Project/placement, ancestor and instruction dependencies, projections and optional event tails.\n"
+            "Credentials and global configuration are excluded. No migration or OpenCode startup occurs."
+        ),
+        "import": (
+            "Current-v2 imports require the recorded source Project/placement and matching schema versions;\n"
+            "relocation and mixed-family conversion refuse. Shared dependency conflicts refuse before writes.\n"
+            "Legacy imports retain target remapping. All imported session rows commit atomically."
+        ),
         "prune": (
             "Preview fields: sessions_to_prune, sessions_to_keep, "
             "oldest_surviving_session_updated, and optional projected logical bytes.\n"

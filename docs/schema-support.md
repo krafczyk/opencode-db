@@ -1,4 +1,4 @@
-# Read-only schema support (U25)
+# Schema, dependency inventory and transfer support (U25–U26)
 
 This is the standalone tool's R18–R19 schema boundary. It does not change native
 OpenCode validation or constitute actual-binary migration/adoption evidence.
@@ -89,7 +89,10 @@ size, export sizes, removable bytes or a prune preview for current v2.
   by history**. `instruction_entry.value` is inline JSON, not a hash reference.
 - Current workspace rows, the exact-location `mkchad.directory:[directory,workspace]`
   KV binding, and `mkchad.instructions-reset:SESSION` KV cutoff are dependencies.
-  Bindings never override authoritative session Project/placement. Project
+  Each binding requires exactly one worktree registration for its
+  `(projectID, root)`; unbound current-session locations need no registration. Registration
+  bytes remain excluded from logical session sizes. Bindings never override
+  authoritative session Project/placement. Project
   resolution event aggregates (`worktree.resolved.1`) are shared placement-replay
   dependencies. Only their stored bytes are included; no replay is performed.
 - Blobs, workspace/binding and project-event dependencies are charged once per
@@ -128,14 +131,74 @@ and replay-only `message.content.updated.1` are included; live stream deltas are
 not durable events. `worktree.resolved.1` uses Project aggregate ownership.
 Unknown retained event types/versions refuse rather than claiming full estimates.
 
-## Mutation boundary
+## Transfer selectors and admission (U26)
+
+`session_dependencies(connection, frozenset(session_ids))` returns immutable
+`SessionDependencies` with `session_ids`, `blob_hashes`, `workspace_ids`, `kv_keys`
+and `project_aggregates` frozensets. It reuses the same read-only inventory and
+ancestor closure as estimates, returning only keys. The caller owns a consistent
+read snapshot and SQL integrity checks. Another family, missing selected ID,
+unknown layout/version or missing non-FK dependency raises `SchemaError`; SQLite
+errors propagate. It never writes SQL. Estimate bytes and selectors are metadata,
+not automatic mutation authority. Typed dependency categories keep a blob hash
+distinct from a workspace, KV or Project aggregate key.
+
+`validate_legacy_part_ownership(connection)` is a narrow read-only invariant used
+by inventory and v2 destination preflight. On a caller-owned snapshot, it returns
+`None` when legacy parts are absent or reference messages with the same session
+owner; mismatches or a missing message table raise `SchemaError`. SQLite read
+errors propagate. It neither writes SQL nor validates the entire v2 closure,
+which may legitimately depend on shared rows about to be imported.
+
+`directory_binding_key(directory, workspace_id)` is pure exact-location key
+encoding for stored string directory/workspace IDs (or `None` for no workspace),
+with compact JSON, Unicode preserved and null workspace identity. It performs no
+normalization or I/O; serialization errors for unsupported types propagate.
+
+Public `transfer.export_sessions(database, project_dir, export_dir)` writes a
+private mode-0600 version-2 current-v2 SQLite archive, atomically published inside
+the mode-0700 output directory. Public
+`transfer.import_sessions(target_project_dir, database, import_file)` validates
+the archive and destination, preflights shared key conflicts before persistent
+writes and commits one atomic session-closure replacement. Paths are existing
+absolute selections except the created export directory; database opens use
+non-creating `mode=rw`, archive reads use `mode=ro`. Both APIs raise bounded
+`TransferError` refusals or `TransferOperationalError` for operational/SQLite
+failures, without row contents. Outcomes report Project IDs, artifact paths and
+closure session counts, never bodies. No OpenCode/process/provider action occurs.
+
+Version-2 archives declare the v2 family, exact recognized migration-ID set and
+`projection-watermark-optional-tail` mode. Baselines, watermarks (including replay
+owner IDs) and optional tails copy verbatim. Neither a full event prefix nor
+runtime archival mode is inferred. Ancestors may cross Projects but never pull
+unrelated sibling/child sessions; retained legacy parent/FKs outside this current
+closure refuse. Referenced shared state and minimal necessary Project identities
+are included; credentials, arbitrary global KV/config and Project commands are
+excluded. Only current-session/exact-binding-root worktree registrations are
+included, not dormant registrations for the entire Project.
+
+Current-v2 import **preserves original placement**. Target Project records and
+worktrees must already agree, target directory must be the recorded source
+directory, table/FK signatures and migration-ID sets must match, and shared rows
+must be absent or identical as stored. Shared conflicts include blobs referenced
+only by history. Target global migration completion must already permit any
+retained legacy rows; it is never imported as new authority. Existing current IDs
+outrank legacy duplicates for collision decisions. A different Project/location
+or mixed-family conversion refuses. V1 version-1 archive/remapping behavior is
+unchanged. Legacy part/message ownership mismatches refuse before cascading
+deletes. An exact location with no archived binding must have no destination
+binding either; destination-only bindings refuse without deleting shared state.
+V1 retains its stricter legacy transfer schema admission. Exact closed
+archive, collision and replacement rules are in [the protocol](protocol.md#session-transfer).
+
+## Other mutation boundary
 
 Schema recognition does not grant mutation admission. Current-v2 indicators
-explicitly refuse export/import, move/repair-move, native and staged prune,
+still explicitly refuse move/repair-move, native and staged prune,
 vacuum-only, and cleanup preview/candidate installation. Cleanup uses
 `v2_cleanup_unsupported`; other operations provide a bounded v2-not-supported
 refusal. Existing retained installation recovery/rollback remains byte-evidence
-based; U25 adds no new v2 recovery capability. U26/U36/U37/U27 own those ports.
+based; no new v2 recovery capability is claimed. U36/U37/U27 own those ports.
 
 ## Fixture/source provenance and verification
 
@@ -190,3 +253,34 @@ limitations remain in the task handbacks; they are not relabeled as passes.
 This package proof does not establish actual Bun migration or private-data
 acceptance. The port uses the separately authorized `mkchad-v1-2` worktree;
 concurrent uncommitted v1 help changes were not included.
+
+U26 adds real SQLite public API/CLI transfer fixtures in `test_v2_transfer.py`
+and `test_cli.py`, preserving existing v1 transfer tests. The continued-event
+fixture characterizes native `Bus.commitDurableEvent`'s sequence fence
+(`bus.ts:342–434`) and additive `SessionProjector.applyUsage`/`UsageRecorded`
+(`session/projector.ts:61–75,661`) at the same source pin. It checks unchanged
+imported projections/tails and one application of a deterministic later event
+under both explicit archival settings. This narrow SQLite seam proves the
+transfer contract; it does not execute native Bus/projectors or migration, and
+is not an OpenCode-native conformance gate. U28 owns actual Bun migration proof.
+
+U26 authoritative acceptance passed **285 tests** with default warnings and
+compiled **45 Python files** outside the checkout. Default-policy SQLite
+`ResourceWarning` output remains recorded; this is not a warning-free result.
+Nine review lenses plus independent validation identified three ownership gaps:
+an outside-closure legacy cascade, missing binding-root registrations, and
+destination-only bindings. Public SQLite regressions failed before the repairs
+and now verify refusal before persistent DML with unchanged destination state.
+Narrow test-coverage suggestions remain separate from demonstrated defects.
+
+The actual isolated wheel build/install passed legacy and v2 CLI round trips,
+repeat-import idempotence, archive privacy, blob-conflict source preservation,
+baseline/watermark retention and still-unported prune refusal. The existing
+task-local declared setuptools backend was reused offline; no backend download
+or runtime dependency was added. Measured wheel
+`opencode_db-0.1.0-py3-none-any.whl` has SHA-256
+`7efb0ebc641bb1eab1daf9ca431f689a5472b2a96211a8bc682c8b0909bab220`.
+Final receipts are under `/tmp/opencode-db-v1/u26/runs/hc26full01`,
+`hc26compile01` and `hc26wheel01`; failed iterations remain in the unit handbacks.
+These source/installed transfer observations do not establish native migration,
+private-data acceptance, release qualification or live adoption.

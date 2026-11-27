@@ -2,7 +2,7 @@
 
 No function opens a database or writes SQL. Callers own a consistent read
 transaction (and integrity checks). Recognition is independent of mutation
-admission: current v2 support here never authorizes transfer, move or cleanup.
+admission: metadata here never independently authorizes transfer, move or cleanup.
 Contracts come from the pinned native SQL, migrations, projectors and Bus; see
 ``docs/schema-support.md`` for versions, ownership and estimate exclusions.
 """
@@ -37,6 +37,24 @@ class Schema:
     session_table: str
     tables: frozenset[str]
     owned: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class SessionDependencies:
+    """Immutable row selectors for a validated current-v2 session closure.
+
+    All fields are frozensets of string keys: authoritative ``session_ids``
+    include ancestors, ``blob_hashes`` include retained history, ``workspace_ids``
+    and ``kv_keys`` name exact placement/reset dependencies, and
+    ``project_aggregates`` name shared placement-replay event owners. This is
+    read-only inventory, not mutation admission or a row-data container.
+    """
+
+    session_ids: frozenset[str]
+    blob_hashes: frozenset[str]
+    workspace_ids: frozenset[str]
+    kv_keys: frozenset[str]
+    project_aggregates: frozenset[str]
 
 
 _LEGACY = {"session": "id", "message": "session_id", "part": "session_id",
@@ -208,6 +226,35 @@ def project_logical_bytes(connection: sqlite3.Connection, project_id: str) -> in
     return _project_logical_sizes(connection, project_id=project_id).get(project_id, 0)
 
 
+def session_dependencies(
+    connection: sqlite3.Connection, session_ids: frozenset[str],
+) -> SessionDependencies:
+    """Return exact known dependency selectors for current-v2 ``session_ids``.
+
+    The caller owns an open consistent read transaction and integrity checks.
+    Validates the same schema/reference inventory as logical estimates, expands
+    only ancestors (never children), and returns immutable keys without row
+    values. Raises SchemaError for another family, missing selected IDs or an
+    incomplete inventory, including a binding without its Project/root worktree
+    registration; unbound locations need no registration. SQLite errors
+    propagate. No SQL writes occur. Transfer must separately validate archive
+    scope, compatibility and destination
+    collision policy before using this metadata for mutation.
+    """
+    schema = detect_schema(connection)
+    if schema.family != "v2":
+        raise SchemaError("session dependency selectors require current v2")
+    sessions = _session_projects(connection, schema)
+    if not session_ids <= sessions.keys():
+        raise SchemaError("database selected session dependency is missing")
+    _, dependencies, references, _ = _inventory(connection, schema, sessions)
+    closure = _expand_closure(session_ids, dependencies)
+    used = set().union(*(references[sid] for sid in closure)) if closure else set()
+    def keys(kind):
+        return frozenset(key for category, key in used if category == kind)
+    return SessionDependencies(frozenset(closure), keys("blob"), keys("workspace"), keys("kv"), keys("project-event"))
+
+
 def _project_logical_sizes(
     connection: sqlite3.Connection, *, project_id: str | None = None,
 ) -> dict[str, int]:
@@ -301,11 +348,37 @@ def _validate_event_versions(db: sqlite3.Connection) -> None:
         raise SchemaError("database event type or version is unsupported")
 
 
+def validate_legacy_part_ownership(connection: sqlite3.Connection) -> None:
+    """Read only the legacy part/message ownership invariant on an open snapshot.
+
+    Returns None when legacy parts are absent or each part names an existing
+    message with the same session owner. Raises SchemaError for mismatches or a
+    missing message table; SQLite read errors propagate. Performs no SQL writes
+    and does not require unrelated v2 dependencies that import may supply.
+    """
+    tables = _tables(connection)
+    if "part" not in tables:
+        return
+    if "message" not in tables or connection.execute("SELECT 1 FROM part p LEFT JOIN message m ON m.id=p.message_id WHERE m.id IS NULL OR p.session_id != m.session_id LIMIT 1").fetchone():
+        raise SchemaError("database legacy part ownership is malformed")
+
+
+def directory_binding_key(directory: str, workspace_id: str | None) -> str:
+    """Return the persisted exact-location KV key for a directory and workspace.
+
+    ``directory`` is the stored directory string; ``workspace_id`` is its stored
+    ID or None. Mirrors the pinned directoryBindingKey JSON encoding, preserving
+    Unicode and null workspace identity. Pure: no I/O, normalization or writes;
+    serialization errors propagate for values outside these parameter types.
+    """
+    return "mkchad.directory:" + json.dumps([directory, workspace_id], ensure_ascii=False, separators=(",", ":"))
+
+
 def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str]):
     payloads = dict.fromkeys(sessions, 0)
     dependencies = {sid: set() for sid in sessions}
     hashes = {sid: set() for sid in sessions}
-    extras: dict[str, int] = {}
+    extras: dict[tuple[str, str], int] = {}
     if schema.family != "v2":
         # Retain the complete legacy estimate boundary, even for empty tables.
         if not set(_LEGACY) <= schema.tables:
@@ -318,9 +391,7 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
                 payloads[owner] += size
             elif schema.family != "v2" or (table not in _LEGACY and table not in {"event_sequence", "event"}):
                 raise SchemaError("database session dependency is missing")
-    if "part" in schema.tables:
-        if db.execute("SELECT 1 FROM part p LEFT JOIN message m ON m.id=p.message_id WHERE m.id IS NULL OR p.session_id != m.session_id LIMIT 1").fetchone():
-            raise SchemaError("database legacy part ownership is malformed")
+    validate_legacy_part_ownership(db)
     if schema.family != "v2":
         return payloads, dependencies, hashes, extras
     _validate_v2_sequences(db)
@@ -331,8 +402,8 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
         if boundary is not None:
             _fork_boundary(db, fork, boundary)
     for sid, initial, current in db.execute("SELECT session_id,initial_values,current_values FROM instruction_state"):
-        hashes[sid].update(_hashes(_object(initial)))
-        hashes[sid].update(_hashes(_object(current)))
+        hashes[sid].update(("blob", h) for h in _hashes(_object(initial)))
+        hashes[sid].update(("blob", h) for h in _hashes(_object(current)))
     projects = _unique_strings(db.execute("SELECT id FROM project"))
     deleted = {row[0] for row in db.execute("SELECT aggregate_id FROM event WHERE type='session.deleted.2'")}
     for owner, kind, value in db.execute("SELECT aggregate_id,type,data FROM event"):
@@ -348,18 +419,18 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
                 raise SchemaError("database event aggregate ownership is unknown")
             continue  # Confirmed deleted aggregates are not extant session payload.
         if kind == "session.instructions.updated.2":
-            hashes[owner].update(_hashes(data.get("delta"), delta=True))
+            hashes[owner].update(("blob", h) for h in _hashes(data.get("delta"), delta=True))
         if kind == "session.forked.2":
             _dependency(dependencies[owner], data.get("parentID"), sessions)
             _fork_boundary(db, data.get("parentID"), json.dumps(data.get("boundary")))
             if "instructions" in data:
-                hashes[owner].update(_hashes(data["instructions"]))
+                hashes[owner].update(("blob", h) for h in _hashes(data["instructions"]))
         if kind == "session.created.1" and data.get("parentID") is not None:
             _dependency(dependencies[owner], data["parentID"], sessions)
     referenced = set().union(*hashes.values()) if hashes else set()
     for hash_value, size in db.execute(f"SELECT hash, {_payload(db, 'instruction_blob')} FROM instruction_blob"):
-        if hash_value in referenced:
-            extras[hash_value] = size
+        if ("blob", hash_value) in referenced:
+            extras[("blob", hash_value)] = size
     if referenced - extras.keys():
         raise SchemaError("database instruction blob dependency is missing")
     if not set(sessions.values()) <= projects:
@@ -371,7 +442,7 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
         for table in ("event_sequence", "event"):
             size += db.execute(f"SELECT COALESCE(SUM({_payload(db, table)}),0) FROM {_quote(table)} WHERE aggregate_id=?", (project,)).fetchone()[0]
         if size:
-            reference = "project-event:" + project
+            reference = ("project-event", project)
             extras[reference] = size
             for sid, owner in sessions.items():
                 if owner == project:
@@ -387,7 +458,7 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
             workspace = workspaces[workspace_id]
             if workspace is None:
                 raise SchemaError("database workspace dependency is missing")
-            reference = "workspace:" + workspace_id
+            reference = ("workspace", workspace_id)
             extras[reference] = workspace[0]
             hashes[sid].add(reference)
         row = db.execute(f"SELECT value, {kv_payload} FROM kv WHERE key=?", (f"mkchad.instructions-reset:{sid}",)).fetchone()
@@ -398,8 +469,10 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
                 raise SchemaError("database instruction cutoff is malformed") from error
             if type(cutoff) is not int or cutoff < 0:
                 raise SchemaError("database instruction cutoff is malformed")
-            payloads[sid] += row[1]
-        key = "mkchad.directory:" + json.dumps([directory, workspace_id], ensure_ascii=False, separators=(",", ":"))
+            reference = ("kv", f"mkchad.instructions-reset:{sid}")
+            extras[reference] = row[1]
+            hashes[sid].add(reference)
+        key = directory_binding_key(directory, workspace_id)
         if key not in bindings:
             bindings[key] = db.execute(f"SELECT value, {kv_payload} FROM kv WHERE key=?", (key,)).fetchone()
         binding = bindings[key]
@@ -407,7 +480,9 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
             value = _object(binding[0])
             if value.get("projectID") not in projects or not isinstance(value.get("root"), str) or not value["root"].startswith("/"):
                 raise SchemaError("database directory binding dependency is missing")
-            reference = "kv:" + key
+            if db.execute("SELECT COUNT(*) FROM worktree WHERE project_id=? AND directory=?", (value["projectID"], value["root"])).fetchone()[0] != 1:
+                raise SchemaError("database directory binding worktree dependency is missing")
+            reference = ("kv", key)
             extras[reference] = binding[1]
             hashes[sid].add(reference)
     return payloads, dependencies, hashes, extras
@@ -448,12 +523,17 @@ def _validate_v2_sequences(db: sqlite3.Connection) -> None:
                 raise SchemaError("database sequence watermark dependency is missing")
 
 
-def _closure_size(selected, payloads, dependencies, hashes, extras) -> int:
+def _expand_closure(selected, dependencies):
     closure = set(selected)
     pending = list(selected)
     while pending:
         for ancestor in dependencies[pending.pop()] - closure:
             closure.add(ancestor)
             pending.append(ancestor)
+    return closure
+
+
+def _closure_size(selected, payloads, dependencies, hashes, extras) -> int:
+    closure = _expand_closure(selected, dependencies)
     used = set().union(*(hashes[sid] for sid in closure)) if closure else set()
     return sum(payloads[sid] for sid in closure) + sum(extras[h] for h in used)

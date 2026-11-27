@@ -35,6 +35,42 @@ from opencode_db.model import (
 class CliContractTests(unittest.TestCase):
     """Freeze command parsing, JSON rendering, and bootstrap safety behavior."""
 
+    def test_v2_transfer_cli_uses_current_identity_and_reports_safe_refusals(self):
+        """U26: exercise export/import and blob refusal through real SQLite CLI calls."""
+        from contextlib import closing
+        from sqlite_fixtures import create_v2_database
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            source, target = root / "source.db", root / "target.db"
+            for path in (source, target):
+                create_v2_database(path)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE project SET worktree=? WHERE id='new'", (str(project),))
+                    db.execute("UPDATE session_v2 SET directory=?", (str(project),))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = cli.main(["export", "--db", str(source), "--project-dir", str(project), "--export-dir", str(root / "exports")])
+            self.assertEqual(code, 0)
+            self.assertIn("source_project_id: new", output.getvalue())
+            archive = next((root / "exports").glob("*.sqlite"))
+            arguments = ["import", "--db", str(target), "--target-project-dir", str(project), "--import", str(archive)]
+            with redirect_stdout(output):
+                self.assertEqual(cli.main(arguments), 0)
+                self.assertEqual(cli.main(arguments), 0)
+            for secret in ("private-credential", "history-only blob", "visible question", "private-session-metadata"):
+                self.assertNotIn(secret, output.getvalue())
+            with closing(sqlite3.connect(target)) as db, db:
+                db.execute("UPDATE instruction_blob SET value='\"conflicting-private-payload\"' WHERE hash='history'")
+            before = target.read_bytes()
+            error = io.StringIO()
+            with redirect_stderr(error):
+                self.assertEqual(cli.main(arguments), EXIT_PRECONDITION_REFUSED)
+            self.assertIn("conflict", error.getvalue())
+            self.assertNotIn("conflicting-private-payload", error.getvalue())
+            self.assertEqual(target.read_bytes(), before)
+
     def test_every_normative_command_parses_with_its_required_selection(self) -> None:
         """Accept each U2 command synopsis without performing cleanup work."""
         database = "/tmp/opencode.db"

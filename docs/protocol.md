@@ -310,6 +310,8 @@ session-directory match. Global session rows are selected only when
 their directory canonically matches the source project directory, preventing
 unrelated global state from crossing projects.
 
+### Legacy archive version 1
+
 An export creates the requested directory with mode `0700`, then atomically
 publishes exactly one mode-`0600` SQLite archive. Its closed schema contains the
 version, canonical export directory, and source project ID in metadata plus these current
@@ -336,6 +338,85 @@ transfer scope; `session.project_id` is intentionally outside that scope.
 Session IDs and parent relationships are retained. A failed insert, check, or
 commit rolls back the entire import; repeating a successful archive import is
 idempotent and does not alter unrelated project state.
+
+### Current-v2 archive version 2
+
+The same CLI/public `export_sessions` and `import_sessions` APIs dispatch current
+`session_v2` state to a separate closed archive format. A legacy version-1 archive
+explicitly denotes the existing legacy transfer table family; it is never guessed
+to be v2 or converted across families. Legacy admission and target remapping stay
+unchanged, including refusal of outside-scope legacy parents.
+
+Version 2 metadata has exactly one row with columns `schema_version` (integer 2),
+`export_dir`, `source_project_id`, `source_directory` (canonical absolute paths),
+`source_family` (`v2`), `source_versions` (canonical sorted JSON migration-ID list),
+and `state_mode` (`projection-watermark-optional-tail`). Unknown metadata, schema,
+version or event-family values refuse. Runtime `Bus.persist` is not a database
+field and is neither inferred nor set by transfer.
+
+Selection resolves against `session_v2`, never retained legacy placement, with the
+same canonical Project/global-directory rules as legacy selection. The archive
+contains every direct current/retained-legacy row owned by its finite dependency
+closure. Current parents/forks and retained created/forked parents extend the
+closure only toward ancestors, deduplicating cycles. Recorded fork boundaries
+must resolve. Missing current/baseline/history-only instruction blobs, workspace,
+binding Project/root worktree registration, parent, fork boundary or required
+sequence watermark refuse. Unbound current-session locations need no worktree
+registration.
+Retained legacy parent/FK dependencies must also fit inside the archive; dormant
+legacy-only ancestors are explicitly refused rather than silently pulled in.
+
+Closed archive tables are the recognized schema's present session-owned tables
+plus `instruction_blob`, `workspace`, `kv`, `worktree`, `migration`, a minimal
+`project(id,worktree)` table and the metadata table. Only referenced blobs,
+workspaces, exact-location directory bindings, session reset cutoffs, the
+completed migration marker and relevant worktree registrations are copied.
+Session/Project event aggregates include exact `event_sequence` rows and all
+supported retained events, preserving `owner_id`, scalar payloads and gaps.
+Required Project records cover current/retained-legacy ownership, directory
+binding ownership and Project event aggregates. No unrelated Project rows,
+credential/account tables, Project commands, global configuration or arbitrary
+KV are allowed. An extra out-of-closure archive row refuses. Explicit views,
+triggers and indexes are not archive objects (automatic PK indexes are allowed).
+
+Import is placement-preserving. Its target directory must equal the recorded
+source directory and resolve the same Project. All dependency Project IDs must
+already exist with the same worktrees; their metadata is never changed. Session
+and shared-table column/FK signatures and migration-ID sets must match exactly.
+Nonempty retained legacy payload requires the target's own completed migration
+marker; transfer does not mint migration completion. Different placement and
+mixed-family conversion refuse. This does not port v2 move/repair-move.
+
+Archive validation runs in one consistent read transaction. The target uses one
+`BEGIN IMMEDIATE` transaction from validation through replacement, with deferred
+FKs. Before persistent writes, existing authoritative Session IDs must match
+their archived Project/directory/workspace. An ID owned by another Project
+refuses. A retained legacy duplicate does not override an existing current
+identity; a legacy-only target ID cannot be taken from a different owner.
+Shared blob/workspace/location-binding/worktree keys and Project event state
+must be absent or identical as stored; differing payloads refuse before writes.
+For every archived current Session's exact `(directory, workspace_id)` location,
+a binding absent from the archive must also be absent in the target. A
+destination-only binding refuses; shared destination bindings are never deleted.
+Before replacement, the legacy part/message ownership invariant is checked:
+each part must reference an existing message with the same `session_id`. This
+prevents FK cascades from deleting unrelated-session parts. This narrow preflight
+does not require the entire destination closure before archive dependencies are
+inserted.
+Session reset cutoff KV is replaced, including removal when absent in the source.
+Global migration/configuration, credential and Project rows are never mutated.
+Import replaces only closure-owned session/event/legacy rows, inserts absent
+shared dependencies, checks SQL integrity/FKs and non-FK closure, then commits.
+Any failure or interruption before commit rolls back. Repeating the same archive
+is idempotent; unrelated sessions and credential sentinels remain untouched.
+
+No event is replayed on export/import. Projection baselines, reserved watermarks
+and optional retained tails remain distinct; a complete retained prefix is not
+required. A subsequent event starts after the preserved watermark, and the native
+sequence fence prevents reprojecting duplicates under its configured archival
+mode. Source-backed additive-projector/SQLite transfer fixtures exercise both
+archival modes; they are not actual Bun migration or native runtime acceptance.
+See [schema support](schema-support.md) for API selectors and source provenance.
 
 ## Sibling project move
 

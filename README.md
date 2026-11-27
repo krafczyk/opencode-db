@@ -122,16 +122,17 @@ shown separately and promoted prompts are not repeated. Transcript output is
 intentionally private: protect stdout and do not redirect it to shared logs.
 There is no `--json` inspection mode.
 
-Current v2 recognition is **read-only support**. Export/import, sibling move,
-repair-move, native/staged prune (including vacuum-only), and cleanup candidate
-creation/installation explicitly refuse current-v2 layouts pending their owning
-ports. Existing v1 mutation admission is preserved. The tool does not run a
-migration or start OpenCode.
+Current v2 supports inspection, estimates and **placement-preserving transfer**.
+Sibling move, repair-move, native/staged prune (including vacuum-only), and
+cleanup candidate creation/installation still explicitly refuse current-v2
+layouts pending their owning ports. Existing v1 mutation admission is preserved.
+The tool does not run a migration or start OpenCode.
 
 ## Session transfer
 
-Session transfer is a project-scoped workflow for moving complete current
-OpenCode session state between projects known to separate databases. It uses the
+Session transfer is a project-scoped workflow for transferring complete supported
+OpenCode session state between existing databases. Legacy import can remap to
+another project; current-v2 import preserves original Project and placement. It uses the
 same bounded optional database selection as every other database command and
 does not discover a database, project, or directory. Arrange database shutdown
 and concurrent-use safety before starting.
@@ -148,11 +149,26 @@ Add `--db /absolute/path/opencode.db` to override the default source database.
 The command prints the canonical export directory, resolved source project ID,
 and one import-file path, never session content. It creates the export directory
 as mode `0700` and publishes one SQLite import file as mode `0600` atomically.
-The archive contains all rows and columns from `session`, `message`, `part`,
+The **legacy version-1 archive** contains all rows and columns from `session`, `message`, `part`,
 `todo`, `session_message`, `session_input`, `session_context_epoch`,
 `session_share`, `event_sequence`, and `event` for the selected project. Global
 sessions are included only when their recorded directory matches the selected
 project directory.
+
+The **current-v2 version-2 archive** instead selects `session_v2` as authoritative,
+including matching retained legacy payload without letting its stale Project or
+directory override current selection. It includes complete parent/fork ancestors
+(even across Projects), current and baseline instruction blobs, history-only
+instruction blobs, inbox/pending state, exact workspace/directory/reset dependencies,
+required worktree registrations and shared Project-resolution event aggregates.
+Every included directory binding requires its `(projectID, root)` worktree row;
+an unbound current-session location needs no registration.
+Referenced cross-Project ancestors bring only their own complete state, never
+unrelated sibling/child sessions. Missing dependencies refuse rather than being
+dropped. Only necessary Project IDs/worktrees and schema migration metadata are
+included; Project commands, global configuration/KV, unrelated blobs and global
+credentials/account tables are excluded. The archive itself remains private
+session data and can contain sensitive session-owned values.
 
 Import that exact file into the selected existing target database and project directory:
 
@@ -164,7 +180,7 @@ opencode-db import --target-project-dir /absolute/target/project \
 Add `--db /absolute/path/target-opencode.db` to override the default target
 database.
 
-Import resolves exactly one target project, preserves session IDs and parent
+**Legacy import** resolves exactly one target project, preserves session IDs and parent
 relationships, changes imported `session.project_id` to that target, stores the
 absolute target in `session.directory`, updates `session.path` relative to
 `project.worktree` when those columns are available, and clears `workspace_id`
@@ -174,6 +190,33 @@ import is idempotent and unrelated projects remain untouched.
 If an imported session ID is already owned by another target project, import
 refuses before changing any target row. Archives with a transferred-table
 foreign key whose parent is outside the archive are also refused.
+
+**Current-v2 import** requires the same recorded source directory, Project identity,
+Project worktrees and recognized schema migration-ID set in the existing target.
+All referenced Project records must already exist; importing does not create or
+overwrite Projects. It preserves every imported session's original placement,
+including ancestor placement and retained legacy duplicates. A different location
+or mixed legacy/v2 conversion explicitly refuses; v2 relocation belongs to the
+separate move port. Legacy version-1 archive compatibility is unchanged.
+
+V2 replaces the complete closure-owned session state in one immediate SQLite
+transaction. Shared blobs/workspaces/bindings/worktree registrations and Project
+event state must be absent or byte-for-byte equivalent as stored; conflicting
+keys refuse **before any persistent destination write**. Reset cutoffs are
+session-owned and replaced with their session. A source-unbound exact location
+must also be unbound in the destination; destination-only bindings refuse rather
+than being deleted. Legacy part/message session ownership is checked before any
+cascading replacement can remove unrelated parts. Repeated import is idempotent;
+unrelated sessions, Projects, credentials and global configuration remain intact.
+Failed inserts/checks and interruption roll back the transaction.
+
+Migrated/copied projections remain a **baseline**, sequence reservations remain a
+**watermark**, and retained events remain an **optional tail**. V2 export/import
+copies these as recorded, including gaps and absent tails; it never invents a
+prefix or replays already projected events. The archive names this state mode
+explicitly, but does not infer the runtime's event-archival setting from stored
+rows. Continued-event SQLite fixture evidence is distinct from native Bun
+migration/replay acceptance, which belongs to the migration unit.
 
 Export and import require existing regular SQLite databases opened in
 `mode=rw`, enable foreign keys, and validate integrity before success. They

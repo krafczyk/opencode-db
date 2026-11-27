@@ -5,8 +5,8 @@ session tables and closed metadata.  This module opens operator-selected
 databases only through SQLite ``mode=rw`` and refuses schemas that could omit
 unknown session-owned state.
 
-Current v2 schemas are explicitly refused until the transfer port owns their
-dependency closure; read-only recognition never grants transfer admission.
+Current v2 uses a separate versioned, placement-preserving snapshot archive.
+Legacy remapping and mutation admission remain independent of that boundary.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ ARCHIVE_METADATA_TABLE = "_opencode_db_transfer_metadata"
 """Reserved table name holding the closed session-transfer archive metadata."""
 
 ARCHIVE_SCHEMA_VERSION = 1
-"""Supported private archive schema version."""
+"""Legacy private archive version; current-v2 uses a separate version-2 format."""
 
 SESSION_SELECTOR_COLUMNS = {
     "session": "id",
@@ -126,7 +126,8 @@ class ExportOutcome:
 
     ``export_dir`` is the canonical directory used, ``source_project_id`` is
     the uniquely resolved OpenCode project, and ``import_file`` is the single
-    private SQLite archive.  Constructing this result has no side effects.
+    private SQLite archive. ``exported_sessions`` counts authoritative closure
+    sessions (including required v2 ancestors). Construction has no side effects.
     """
 
     export_dir: Path
@@ -236,6 +237,12 @@ def export_sessions(
     checks, or publication failure.  It reads the database in one transaction,
     writes only a temporary archive, and atomically publishes one mode-``0600``
     file without printing session data.
+
+    Current-v2 archives include the validated ancestor/blob/placement closure,
+    projection baseline, reserved watermarks and optional retained events. They
+    require each directory binding's Project/root worktree registration, while
+    unbound locations need no registration. They preserve placement on import;
+    legacy archives retain target remapping.
     """
     source_path = _existing_regular_path(database, "database")
     source_dir = _existing_directory(project_dir, "project directory")
@@ -245,19 +252,26 @@ def export_sessions(
     try:
         connection.execute("BEGIN")
         _validate_database(connection)
-        _validate_session_schema(connection, archive=False)
-        session_directory_matches = _session_directory_matches(connection, source_dir)
-        project_id, _worktree = _resolve_project(
-            connection, source_dir, session_directory_matches
-        )
-        session_ids = _export_session_ids(
-            connection, project_id, session_directory_matches
-        )
-        _prepare_session_selection(connection, session_ids)
-        _validate_session_parents(connection, selected=True)
-        _validate_transferred_foreign_keys(connection, selected=True)
-        temporary = _new_temporary_file(output_dir)
-        _write_archive(connection, temporary, output_dir, project_id)
+        if "session_v2" in _table_names(connection):
+            from . import transfer_v2
+            project_id, selection = transfer_v2.prepare_export(connection, source_dir)
+            session_ids = sorted(selection.session_ids)
+            temporary = _new_temporary_file(output_dir)
+            transfer_v2.write_archive(connection, temporary, output_dir, source_dir, project_id, selection)
+        else:
+            _validate_session_schema(connection, archive=False)
+            session_directory_matches = _session_directory_matches(connection, source_dir)
+            project_id, _worktree = _resolve_project(
+                connection, source_dir, session_directory_matches
+            )
+            session_ids = _export_session_ids(
+                connection, project_id, session_directory_matches
+            )
+            _prepare_session_selection(connection, session_ids)
+            _validate_session_parents(connection, selected=True)
+            _validate_transferred_foreign_keys(connection, selected=True)
+            temporary = _new_temporary_file(output_dir)
+            _write_archive(connection, temporary, output_dir, project_id)
         connection.rollback()
         import_file = output_dir / _archive_name()
         os.replace(temporary, import_file)
@@ -266,10 +280,13 @@ def export_sessions(
         _sync_file(import_file)
         _sync_directory(output_dir)
         return ExportOutcome(output_dir, project_id, import_file, len(session_ids))
+    except SchemaError as error:
+        connection.rollback()
+        raise TransferError(str(error)) from error
     except TransferError:
         connection.rollback()
         raise
-    except (OSError, sqlite3.Error, ValueError) as error:
+    except (OSError, sqlite3.Error, ValueError, TypeError) as error:
         connection.rollback()
         raise TransferOperationalError("session export failed") from error
     finally:
@@ -288,9 +305,16 @@ def import_sessions(
     ``import_file`` is an existing regular private archive.  Returns the target
     project ID and count of replaced session rows.  Raises :class:`TransferError`
     for malformed archives, ambiguous projects, incompatible schemas, integrity
-    failures, or SQLite errors.  The function reads the archive, remaps imported
+    failures, or SQLite errors. For legacy archives it reads and remaps imported
     sessions to the target project/directory, clears ``workspace_id`` when that
     column exists, and commits all replacement rows together or rolls back.
+
+    Current-v2 archives instead preserve original Project/placement and include
+    required ancestors and shared dependencies. A different target location or
+    family, missing dependency or conflicting shared payload refuses before
+    persistent writes. Destination legacy part/message ownership mismatches and
+    destination-only exact-location bindings also refuse before writes. No
+    archived event is replayed during import.
     """
     target_dir = _existing_directory(target_project_dir, "target project directory")
     target_path = _existing_regular_path(database, "database")
@@ -298,6 +322,10 @@ def import_sessions(
     archive = _open_ro(archive_path)
     target: sqlite3.Connection | None = None
     try:
+        archive.execute("BEGIN")
+        if "session_v2" in _table_names(archive):
+            from . import transfer_v2
+            return transfer_v2.import_archive(archive, target_path, target_dir)
         session_ids, archive_signatures = _read_archive(archive)
         target = _open_rw(target_path)
         _validate_database(target)
@@ -334,11 +362,15 @@ def import_sessions(
         _validate_database(target)
         target.commit()
         return ImportOutcome(target_project_id, len(session_ids))
+    except SchemaError as error:
+        if target is not None:
+            target.rollback()
+        raise TransferError(str(error)) from error
     except TransferError:
         if target is not None:
             target.rollback()
         raise
-    except (OSError, sqlite3.Error, ValueError) as error:
+    except (OSError, sqlite3.Error, ValueError, TypeError) as error:
         if target is not None:
             target.rollback()
         raise TransferOperationalError("session import failed") from error
@@ -538,6 +570,7 @@ def _resolve_project(
     connection: sqlite3.Connection,
     directory: Path,
     session_directory_matches: dict[tuple[object, object], bool],
+    *, session_table: str = "session",
 ) -> tuple[str, str | None]:
     """Resolve one project ID from worktree, project-directory, or session paths.
 
@@ -574,11 +607,11 @@ def _resolve_project(
                     and _same_directory(recorded, directory)
                 ):
                     matches.add(project_id)
-    session_columns = _columns(connection, "session")
+    session_columns = _columns(connection, session_table)
     global_match = False
     if {"project_id", "directory"} <= set(session_columns):
         for project_id, recorded in connection.execute(
-            "SELECT project_id, directory FROM session"
+            f"SELECT project_id, directory FROM {_quote(session_table)}"
         ):
             if (
                 not isinstance(project_id, str)
@@ -608,11 +641,11 @@ def _same_directory(recorded: object, expected: Path) -> bool:
 
 
 def _session_directory_matches(
-    connection: sqlite3.Connection, expected: Path
+    connection: sqlite3.Connection, expected: Path, *, session_table: str = "session",
 ) -> dict[tuple[object, object], bool]:
     """Cache canonical matches for distinct recorded session project/directories."""
     rows = connection.execute(
-        "SELECT DISTINCT project_id, directory FROM session"
+        f"SELECT DISTINCT project_id, directory FROM {_quote(session_table)}"
     ).fetchall()
     return {
         (project_id, directory): _same_directory(directory, expected)
@@ -624,10 +657,11 @@ def _export_session_ids(
     connection: sqlite3.Connection,
     project_id: str,
     session_directory_matches: dict[tuple[object, object], bool],
+    *, session_table: str = "session",
 ) -> list[str]:
     """Select the resolved project's sessions plus only directory-scoped globals."""
     rows = connection.execute(
-        "SELECT id, project_id, directory FROM session"
+        f"SELECT id, project_id, directory FROM {_quote(session_table)}"
     ).fetchall()
     session_ids: list[str] = []
     for session_id, recorded_project_id, directory in rows:
