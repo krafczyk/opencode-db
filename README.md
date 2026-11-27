@@ -123,10 +123,10 @@ intentionally private: protect stdout and do not redirect it to shared logs.
 There is no `--json` inspection mode.
 
 Current v2 supports inspection, estimates, **placement-preserving transfer**,
-and bounded structured sibling move/repair-move as described below.
-Native/staged prune (including vacuum-only) and
-cleanup candidate creation/installation still explicitly refuse current-v2
-layouts pending their owning ports. Existing v1 mutation admission is preserved.
+bounded structured sibling move/repair-move, and direct session pruning/vacuum
+as described below. Current-v2 **staged pruning/timestamp catch-up** and cleanup
+candidate creation/installation explicitly refuse. Existing v1 mutation and
+staged behavior is preserved.
 The tool does not run a migration or start OpenCode.
 
 ## Session transfer
@@ -549,7 +549,7 @@ opencode-db cleanup prune-backup \
 
 ## Active session pruning
 
-For long prunes with minimal downtime, use the opt-in
+For long **legacy** prunes with minimal downtime, use the opt-in
 [staged prune and update workflow](#staged-prune-and-update). Ordinary `prune`
 below remains the direct active-database operation.
 
@@ -582,6 +582,13 @@ windows; time spent reviewing or confirming the preview consumes none of those
 windows. Slow or oversized evidence fails with a bounded phase-specific
 diagnostic before authorization or deletion. On large databases, allow planning
 for one health scan and application for two scans plus deletion.
+Current-v2 additionally bounds its global known ownership/dependency inventory
+(including schema evidence) to 250,000 observations and 64 MiB before reference
+materialization. It binds a private digest of those observations to the preview
+and re-captures under the writer lock. Unrelated known history or placement changes
+can therefore require a new preview, and a large global inventory can refuse even
+a small scoped selection. Current-v2 work includes dependency and cascade scans
+in addition to health scans; allow for those within each phase budget.
 
 Without `--yes`, both stdin and stdout must be terminals after that preview and
 only an exact lowercase `y` authorizes any remaining mutation; other input, EOF,
@@ -625,10 +632,37 @@ older than now minus the duration. `SIZE` uses the explicit grammar
 estimates fit the target. If the newest session itself exceeds the target, it and
 all older candidates are pruned.
 
+For current v2, `session_v2` alone drives Project scope, IDs and update ordering;
+retained legacy duplicates never select extra sessions. A size target uses the
+**union** of the retained prefix's supported logical closures, counting shared
+blobs, placement and ancestors once. It does not sum overlapping session estimates.
+If an unselected current session, retained created/forked fact (including a deleted
+aggregate), or retained legacy child depends on a selected parent, pruning refuses.
+It never expands the reviewed selection or rewrites survivor references to meet a
+count or size target.
+
+Deletion removes selected current rows, matching retained legacy rows, Session
+events/watermarks and exact `mkchad.instructions-reset:SESSION` cutoffs atomically.
+An instruction blob is removed only if the selected state referenced it and no
+surviving supported holder does: initial/current maps and retained instruction
+update/fork facts across **all** Projects and deleted-session histories count.
+Missing references, unknown ownership/event versions, ambiguous hash maps and
+outside-selection FK cascades refuse before writes. Delta `removed` is a tombstone;
+inline instruction entries and arbitrary JSON strings are not hash references.
+Unreferenced blobs, dormant legacy-only state, Project/workspace/worktree/binding
+rows and global credentials/configuration remain. Surviving migrated baselines,
+reserved watermarks and optional/gapped event tails stay as recorded; no prefix,
+event, replay or native restart is manufactured.
+
 `--estimate-size` reports projected logical bytes before authorization and
 committed logical bytes after pruning without rendering row data. Ordinary
 deletion makes SQLite pages reusable but usually does not shrink the database
 file.
+Current-v2 deleted logical bytes count only the rows actually removed, with each
+exclusive blob/reset row counted once; retained shared dependencies are excluded.
+These removable **payload** bytes and total database payload bytes exclude SQLite
+pages, indexes, record overhead, freelist and WAL. Neither they nor closure targets
+predict physical/reclaimable disk bytes.
 `--vacuum` runs only after a successful revalidated delete transaction (or a
 revalidated zero-selection request), physically compacts the database, and
 reports resulting file bytes. Selector decisions always use logical estimates,
@@ -640,6 +674,8 @@ no selector, project scope, estimate, or `--vacuum`; it validates and confirms t
 selected database, changes no session rows, and uses its own `--timeout-seconds`
 window. SQLite vacuum can still fail for reasons such as insufficient temporary
 storage even when its timeout is long enough.
+Interruption of post-commit vacuum also reports the committed deletion and the
+same vacuum-only recovery, rather than implying rollback.
 
 ### Prune failure diagnostics
 
@@ -674,6 +710,11 @@ so instead of guessing. Additional detail is automatic on stderr and bounded
 to 8192 characters; success output and exit classes are unchanged.
 
 ### Staged prune and update
+
+This profile remains **legacy-only**. Current-v2 sources refuse before new job
+allocation and at resumed source-schema admission, so direct-v2 support cannot
+route through legacy timestamp selection/catch-up or cutover. V2 staged parity is
+not claimed. Cleanup's separately guarded copy/install workflow is unchanged.
 
 `--staged` makes a consistent SQLite backup and performs selection, deletion and
 optional vacuum on a **private copy**. Keep using OpenCode on the original while

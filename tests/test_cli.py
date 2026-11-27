@@ -35,6 +35,40 @@ from opencode_db.model import (
 class CliContractTests(unittest.TestCase):
     """Freeze command parsing, JSON rendering, and bootstrap safety behavior."""
 
+    def test_v2_prune_process_confirmation_selection_and_vacuum_retry(self):
+        """U37: real public process uses current scope and vacuum changes no rows."""
+        from contextlib import closing
+        from sqlite_fixtures import create_v2_database
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'current.db'
+            create_v2_database(database)
+            def run(*args):
+                environment = {**os.environ, 'PYTHONPATH': str(Path(__file__).parents[1] / 'src')}
+                return subprocess.run([sys.executable, '-B', '-m', 'opencode_db', 'prune', '--db', str(database), *args],
+                                      cwd=directory, env=environment, capture_output=True, text=True, timeout=30)
+            before = database.read_bytes()
+            refused = run('--oldest', '1')
+            self.assertEqual(refused.returncode, EXIT_PRECONDITION_REFUSED)
+            self.assertIn('sessions_to_prune: 1', refused.stdout)
+            self.assertEqual(database.read_bytes(), before)
+            zero = run('--project-id', 'old', '--oldest', '1')
+            self.assertEqual(zero.returncode, 0, zero.stderr)
+            self.assertIn('pruned_sessions: 0', zero.stdout)
+            self.assertEqual(database.read_bytes(), before)
+            deleted = run('--project-id', 'new', '--oldest', '1', '--estimate-size', '--yes')
+            self.assertEqual(deleted.returncode, 0, deleted.stderr)
+            self.assertIn('pruned_sessions: 1', deleted.stdout)
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM session_v2').fetchone(), (0,))
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM session').fetchone(), (0,))
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM credential').fetchone(), (1,))
+            vacuumed = run('--vacuum-only', '--yes')
+            self.assertEqual(vacuumed.returncode, 0, vacuumed.stderr)
+            self.assertIn('opencode-db: vacuumed', vacuumed.stdout)
+            for result in (refused, zero, deleted, vacuumed):
+                for private in ('private-credential', 'visible question', 'history-only blob', 'Current', 'Legacy'):
+                    self.assertNotIn(private, result.stdout + result.stderr)
+
     def test_v2_transfer_cli_uses_current_identity_and_reports_safe_refusals(self):
         """U26: exercise export/import and blob refusal through real SQLite CLI calls."""
         from contextlib import closing

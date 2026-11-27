@@ -9,9 +9,23 @@ Contracts come from the pinned native SQL, migrations, projectors and Bus; see
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 import json
 import sqlite3
+from typing import TypeVar
+
+
+_T = TypeVar('_T')
+
+
+def _checked(values: Iterable[_T], check_deadline: Callable[[], None] | None) -> Iterator[_T]:
+    if check_deadline is None:
+        yield from values
+    else:
+        for value in values:
+            check_deadline()
+            yield value
 
 
 class SchemaError(RuntimeError):
@@ -187,6 +201,7 @@ def detect_schema(connection: sqlite3.Connection) -> Schema:
 def session_logical_sizes(
     connection: sqlite3.Connection, *, project_id: str | None = None,
     session_id: str | None = None,
+    check_deadline: Callable[[], None] | None = None,
 ) -> dict[str, int]:
     """Estimate complete known payload closure for each matching session.
 
@@ -196,12 +211,17 @@ def session_logical_sizes(
     V2 closures include ancestors, retained legacy rows, history-only instruction
     blobs and reset KV state; shared dependencies count once per closure. Values
     use SQLite BLOB lengths, excluding physical SQLite overhead. No SQL writes.
+    Optional ``check_deadline`` is a zero-argument cooperative callback, invoked
+    during session inventory, reference and ancestor loops; its exceptions
+    propagate unchanged. Omit it for the existing unchecked read-only behavior.
+    Callers still own SQLite progress handling; callbacks do not preempt a SQL
+    statement or an individual JSON decode.
     """
     schema = detect_schema(connection)
-    rows = _session_projects(connection, schema)
-    selected = [sid for sid, pid in rows.items() if (project_id is None or pid == project_id) and (session_id is None or sid == session_id)]
-    payloads, dependencies, blobs, extras = _inventory(connection, schema, rows)
-    return {sid: _closure_size({sid}, payloads, dependencies, blobs, extras) for sid in selected}
+    rows = _session_projects(connection, schema, check_deadline=check_deadline)
+    selected = [sid for sid, pid in _checked(rows.items(), check_deadline) if (project_id is None or pid == project_id) and (session_id is None or sid == session_id)]
+    payloads, dependencies, blobs, extras = _inventory(connection, schema, rows, check_deadline=check_deadline)
+    return {sid: _closure_size({sid}, payloads, dependencies, blobs, extras, check_deadline=check_deadline) for sid in _checked(selected, check_deadline)}
 
 
 def project_logical_sizes(connection: sqlite3.Connection) -> dict[str, int]:
@@ -322,21 +342,21 @@ def _object(value: object) -> dict:
     return result
 
 
-def _unique_strings(rows) -> set[str]:
-    values = [row[0] for row in rows]
-    if any(not isinstance(v, str) or not v for v in values) or len(set(values)) != len(values):
+def _unique_strings(rows, *, check_deadline=None) -> set[str]:
+    values = [row[0] for row in _checked(rows, check_deadline)]
+    if any(not isinstance(v, str) or not v for v in _checked(values, check_deadline)) or len(set(_checked(values, check_deadline))) != len(values):
         raise SchemaError("database ownership is malformed")
-    return set(values)
+    return set(_checked(values, check_deadline))
 
 
-def _session_projects(db: sqlite3.Connection, schema: Schema) -> dict[str, str]:
+def _session_projects(db: sqlite3.Connection, schema: Schema, *, check_deadline=None) -> dict[str, str]:
     if schema.session_table not in schema.tables or not {"id", "project_id", "time_updated"} <= set(_columns(db, schema.session_table)):
         raise SchemaError("database session schema is incomplete")
     records = db.execute(f"SELECT id, project_id FROM {_quote(schema.session_table)}").fetchall()
-    _unique_strings(records)
-    if any(not isinstance(pid, str) or not pid for _, pid in records):
+    _unique_strings(records, check_deadline=check_deadline)
+    if any(not isinstance(pid, str) or not pid for _, pid in _checked(records, check_deadline)):
         raise SchemaError("database session ownership is malformed")
-    return dict(records)
+    return dict(_checked(records, check_deadline))
 
 
 def _payload(db: sqlite3.Connection, table: str) -> str:
@@ -374,19 +394,19 @@ def directory_binding_key(directory: str, workspace_id: str | None) -> str:
     return "mkchad.directory:" + json.dumps([directory, workspace_id], ensure_ascii=False, separators=(",", ":"))
 
 
-def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str]):
-    payloads = dict.fromkeys(sessions, 0)
-    dependencies = {sid: set() for sid in sessions}
-    hashes = {sid: set() for sid in sessions}
+def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str], *, check_deadline=None):
+    payloads = dict.fromkeys(_checked(sessions, check_deadline), 0)
+    dependencies = {sid: set() for sid in _checked(sessions, check_deadline)}
+    hashes = {sid: set() for sid in _checked(sessions, check_deadline)}
     extras: dict[tuple[str, str], int] = {}
     if schema.family != "v2":
         # Retain the complete legacy estimate boundary, even for empty tables.
         if not set(_LEGACY) <= schema.tables:
             raise SchemaError("database session schema is incomplete")
-    for table, selector in schema.owned:
+    for table, selector in _checked(schema.owned, check_deadline):
         if selector not in _columns(db, table):
             raise SchemaError("database session schema is incomplete")
-        for owner, size in db.execute(f"SELECT {_quote(selector)}, SUM({_payload(db, table)}) FROM {_quote(table)} GROUP BY {_quote(selector)}"):
+        for owner, size in _checked(db.execute(f"SELECT {_quote(selector)}, SUM({_payload(db, table)}) FROM {_quote(table)} GROUP BY {_quote(selector)}"), check_deadline):
             if owner in payloads:
                 payloads[owner] += size
             elif schema.family != "v2" or (table not in _LEGACY and table not in {"event_sequence", "event"}):
@@ -394,19 +414,19 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
     validate_legacy_part_ownership(db)
     if schema.family != "v2":
         return payloads, dependencies, hashes, extras
-    _validate_v2_sequences(db)
-    for sid, parent, fork, boundary in db.execute("SELECT id,parent_id,fork_session_id,fork_boundary FROM session_v2"):
+    _validate_v2_sequences(db, check_deadline=check_deadline)
+    for sid, parent, fork, boundary in _checked(db.execute("SELECT id,parent_id,fork_session_id,fork_boundary FROM session_v2"), check_deadline):
         for ref in (parent, fork):
             if ref is not None:
                 _dependency(dependencies[sid], ref, sessions)
         if boundary is not None:
             _fork_boundary(db, fork, boundary)
-    for sid, initial, current in db.execute("SELECT session_id,initial_values,current_values FROM instruction_state"):
-        hashes[sid].update(("blob", h) for h in _hashes(_object(initial)))
-        hashes[sid].update(("blob", h) for h in _hashes(_object(current)))
-    projects = _unique_strings(db.execute("SELECT id FROM project"))
-    deleted = {row[0] for row in db.execute("SELECT aggregate_id FROM event WHERE type='session.deleted.2'")}
-    for owner, kind, value in db.execute("SELECT aggregate_id,type,data FROM event"):
+    for sid, initial, current in _checked(db.execute("SELECT session_id,initial_values,current_values FROM instruction_state"), check_deadline):
+        hashes[sid].update(("blob", h) for h in _checked(_hashes(_object(initial), check_deadline=check_deadline), check_deadline))
+        hashes[sid].update(("blob", h) for h in _checked(_hashes(_object(current), check_deadline=check_deadline), check_deadline))
+    projects = _unique_strings(db.execute("SELECT id FROM project"), check_deadline=check_deadline)
+    deleted = {row[0] for row in _checked(db.execute("SELECT aggregate_id FROM event WHERE type='session.deleted.2'"), check_deadline)}
+    for owner, kind, value in _checked(db.execute("SELECT aggregate_id,type,data FROM event"), check_deadline):
         data = _object(value)
         if kind == "worktree.resolved.1":
             if data.get("projectID") != owner or owner not in projects:
@@ -419,39 +439,41 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
                 raise SchemaError("database event aggregate ownership is unknown")
             continue  # Confirmed deleted aggregates are not extant session payload.
         if kind == "session.instructions.updated.2":
-            hashes[owner].update(("blob", h) for h in _hashes(data.get("delta"), delta=True))
+            hashes[owner].update(("blob", h) for h in _checked(_hashes(data.get("delta"), delta=True, check_deadline=check_deadline), check_deadline))
         if kind == "session.forked.2":
             _dependency(dependencies[owner], data.get("parentID"), sessions)
             _fork_boundary(db, data.get("parentID"), json.dumps(data.get("boundary")))
             if "instructions" in data:
-                hashes[owner].update(("blob", h) for h in _hashes(data["instructions"]))
+                hashes[owner].update(("blob", h) for h in _checked(_hashes(data["instructions"], check_deadline=check_deadline), check_deadline))
         if kind == "session.created.1" and data.get("parentID") is not None:
             _dependency(dependencies[owner], data["parentID"], sessions)
-    referenced = set().union(*hashes.values()) if hashes else set()
-    for hash_value, size in db.execute(f"SELECT hash, {_payload(db, 'instruction_blob')} FROM instruction_blob"):
+    referenced = set()
+    for references in _checked(hashes.values(), check_deadline):
+        referenced.update(_checked(references, check_deadline))
+    for hash_value, size in _checked(db.execute(f"SELECT hash, {_payload(db, 'instruction_blob')} FROM instruction_blob"), check_deadline):
         if ("blob", hash_value) in referenced:
             extras[("blob", hash_value)] = size
-    if referenced - extras.keys():
+    if any(ref not in extras for ref in _checked(referenced, check_deadline)):
         raise SchemaError("database instruction blob dependency is missing")
-    if not set(sessions.values()) <= projects:
+    if not set(_checked(sessions.values(), check_deadline)) <= projects:
         raise SchemaError("database session project dependency is missing")
     # Project-resolution aggregates are shared replay dependencies of placement,
     # not session events. Never interpret global credential/KV rows as payload.
-    for project in projects:
+    for project in _checked(projects, check_deadline):
         size = 0
         for table in ("event_sequence", "event"):
             size += db.execute(f"SELECT COALESCE(SUM({_payload(db, table)}),0) FROM {_quote(table)} WHERE aggregate_id=?", (project,)).fetchone()[0]
         if size:
             reference = ("project-event", project)
             extras[reference] = size
-            for sid, owner in sessions.items():
+            for sid, owner in _checked(sessions.items(), check_deadline):
                 if owner == project:
                     hashes[sid].add(reference)
     workspace_payload = _payload(db, "workspace")
     kv_payload = _payload(db, "kv")
     workspaces = {}
     bindings = {}
-    for sid, directory, workspace_id in db.execute("SELECT id,directory,workspace_id FROM session_v2"):
+    for sid, directory, workspace_id in _checked(db.execute("SELECT id,directory,workspace_id FROM session_v2"), check_deadline):
         if workspace_id is not None:
             if workspace_id not in workspaces:
                 workspaces[workspace_id] = db.execute(f"SELECT {workspace_payload} FROM workspace WHERE id=?", (workspace_id,)).fetchone()
@@ -488,10 +510,10 @@ def _inventory(db: sqlite3.Connection, schema: Schema, sessions: dict[str, str])
     return payloads, dependencies, hashes, extras
 
 
-def _hashes(values: object, *, delta: bool = False) -> set[str]:
-    if not isinstance(values, dict) or any(not isinstance(v, str) or not v for v in values.values()):
+def _hashes(values: object, *, delta: bool = False, check_deadline=None) -> set[str]:
+    if not isinstance(values, dict) or any(not isinstance(v, str) or not v for v in _checked(values.values(), check_deadline)):
         raise SchemaError("database instruction references are malformed")
-    return {v for v in values.values() if not (delta and v == "removed")}
+    return {v for v in _checked(values.values(), check_deadline) if not (delta and v == "removed")}
 
 
 def _dependency(target: set[str], reference: object, sessions: dict[str, str]) -> None:
@@ -508,9 +530,9 @@ def _fork_boundary(db: sqlite3.Connection, parent: object, boundary: object) -> 
         raise SchemaError("database fork boundary dependency is missing")
 
 
-def _validate_v2_sequences(db: sqlite3.Connection) -> None:
-    watermarks = dict(db.execute("SELECT aggregate_id,seq FROM event_sequence"))
-    if any(type(seq) is not int or seq < -1 for seq in watermarks.values()):
+def _validate_v2_sequences(db: sqlite3.Connection, *, check_deadline=None) -> None:
+    watermarks = dict(_checked(db.execute("SELECT aggregate_id,seq FROM event_sequence"), check_deadline))
+    if any(type(seq) is not int or seq < -1 for seq in _checked(watermarks.values(), check_deadline)):
         raise SchemaError("database sequence watermark is malformed")
     for table, owner, sequence in (("session_message", "session_id", "seq"),
                                    ("session_inbox", "session_id", "enqueued_seq"),
@@ -518,22 +540,27 @@ def _validate_v2_sequences(db: sqlite3.Connection) -> None:
                                    ("instruction_state", "session_id", "through_seq"),
                                    ("instruction_state", "session_id", "epoch_start"),
                                    ("event", "aggregate_id", "seq")):
-        for sid, seq in db.execute(f"SELECT {_quote(owner)},{_quote(sequence)} FROM {_quote(table)}"):
+        for sid, seq in _checked(db.execute(f"SELECT {_quote(owner)},{_quote(sequence)} FROM {_quote(table)}"), check_deadline):
             if type(seq) is not int or seq < 0 or sid not in watermarks or seq > watermarks[sid]:
                 raise SchemaError("database sequence watermark dependency is missing")
 
 
-def _expand_closure(selected, dependencies):
-    closure = set(selected)
-    pending = list(selected)
+def _expand_closure(selected, dependencies, *, check_deadline=None):
+    closure = set(_checked(selected, check_deadline))
+    pending = list(_checked(selected, check_deadline))
     while pending:
-        for ancestor in dependencies[pending.pop()] - closure:
-            closure.add(ancestor)
-            pending.append(ancestor)
+        if check_deadline is not None:
+            check_deadline()
+        for ancestor in _checked(dependencies[pending.pop()], check_deadline):
+            if ancestor not in closure:
+                closure.add(ancestor)
+                pending.append(ancestor)
     return closure
 
 
-def _closure_size(selected, payloads, dependencies, hashes, extras) -> int:
-    closure = _expand_closure(selected, dependencies)
-    used = set().union(*(hashes[sid] for sid in closure)) if closure else set()
-    return sum(payloads[sid] for sid in closure) + sum(extras[h] for h in used)
+def _closure_size(selected, payloads, dependencies, hashes, extras, *, check_deadline=None) -> int:
+    closure = _expand_closure(selected, dependencies, check_deadline=check_deadline)
+    used = set()
+    for sid in _checked(closure, check_deadline):
+        used.update(_checked(hashes[sid], check_deadline))
+    return sum(payloads[sid] for sid in _checked(closure, check_deadline)) + sum(extras[h] for h in _checked(used, check_deadline))

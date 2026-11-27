@@ -61,6 +61,43 @@ class V2SchemaTests(unittest.TestCase):
             self.assertEqual(detect_schema(db).family, "v2")
             self.assertGreater(session_logical_sizes(db)["s"], 0)
 
+    def test_session_estimate_callback_preserves_results_errors_and_readonly_behavior(self):
+        """The additive callback keeps selection and validation order unless it raises."""
+        from opencode_db import schema, prune
+
+        before = self.path.read_bytes()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('BEGIN')
+            calls = []
+            for filters in ({}, {'project_id': 'new'}, {'project_id': 'old'},
+                            {'session_id': 's'}, {'session_id': 'missing'}):
+                with self.subTest(filters=filters):
+                    expected = schema.session_logical_sizes(db, **filters)
+                    actual = schema.session_logical_sizes(db, check_deadline=lambda: calls.append(None), **filters)
+                    self.assertEqual(list(actual.items()), list(expected.items()))
+                    self.assertEqual(schema.session_logical_sizes(db, check_deadline=None, **filters), expected)
+                    self.assertEqual(prune.session_logical_sizes(db, **filters), expected)
+                    with patch.object(prune.time, 'monotonic', return_value=0.0):
+                        self.assertEqual(prune.session_logical_sizes(db, deadline=1.0, **filters), expected)
+            self.assertTrue(calls)
+            failure = RuntimeError('caller-owned cancellation')
+            def cancel():
+                raise failure
+            with self.assertRaises(RuntimeError) as raised:
+                schema.session_logical_sizes(db, check_deadline=cancel)
+            self.assertIs(raised.exception, failure)
+            # Two distinct invalid dependencies must retain the first refusal.
+            db.execute("UPDATE session_v2 SET parent_id='missing'")
+            db.execute("DELETE FROM instruction_blob WHERE hash='history'")
+            for callback in (None, lambda: None):
+                with self.assertRaisesRegex(schema.SchemaError, '^database parent or fork dependency is missing$'):
+                    schema.session_logical_sizes(db, check_deadline=callback)
+            with self.assertRaisesRegex(prune.PruneError, '^database parent or fork dependency is missing$') as raised:
+                prune.session_logical_sizes(db)
+            self.assertNotIsInstance(raised.exception, prune.PruneOperationalError)
+            db.rollback()
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_unknown_versions_mixed_and_linked_state_refuse(self):
         changes = [
             "INSERT INTO migration VALUES('20990101000000_future',1)",
@@ -84,10 +121,11 @@ class V2SchemaTests(unittest.TestCase):
                 with self.assertRaises(InspectionError):
                     inspect_database(path, "show-project", project_id="new", estimate_project_size=True)
 
-    def test_v2_move_schema_admission_keeps_other_mutation_guards(self):
-        """U36 admits its closed schema without authorizing prune/legacy transfer."""
-        with self.assertRaisesRegex(PruneError, "v2.*not supported"):
-            plan_prune(PruneRequest(str(self.path), oldest="1"))
+    def test_v2_move_and_prune_admission_keep_legacy_transfer_guard(self):
+        """U36/U37 admit their own operations without widening legacy admission."""
+        before = self.path.read_bytes()
+        self.assertEqual(plan_prune(PruneRequest(str(self.path), oldest="1")).preview.sessions_to_prune, 1)
+        self.assertEqual(self.path.read_bytes(), before)
         with closing(sqlite3.connect(self.path)) as db, db:
             with self.assertRaisesRegex(TransferError, "v2.*not supported"):
                 _validate_session_schema(db, archive=False)

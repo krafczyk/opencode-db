@@ -77,6 +77,10 @@ dependencies as specified in `schema-support.md`; they need not be additive.
 
 ## Active session pruning
 
+Direct pruning and vacuum-only support the existing legacy mutation family and
+known current-v2 layouts. This admission is separate from staged pruning,
+placement-preserving transfer, metadata-only move, and copy-first cleanup.
+
 The human-only active pruning grammar is:
 
 ```text
@@ -95,6 +99,11 @@ form deletes candidates older than now minus the duration. `SIZE` is strictly
 the newest contiguous prefix whose complete known session logical estimates fit;
 when the newest session alone is over target it and all older candidates are
 deleted.
+On current v2 the prefix budget is a union of complete supported closures, with
+shared dependencies counted once, rather than a sum of overlapping session sizes.
+`session_v2` is authoritative for identity, Project scope and timestamps even when
+matching retained legacy rows disagree. A survivor dependency on any selected
+parent/fork refuses instead of widening selection or rewriting history.
 
 The command first opens only its existing selected database through SQLite
 `mode=ro` and calculates, writes, and flushes this canonical aggregate preview
@@ -123,6 +132,14 @@ windows; preview review and confirmation time consumes none of those windows.
 Exceeding a count, byte, or time bound refuses with a phase-specific diagnostic
 before authorization or deletion. Large-database timeout selection must allow
 planning for one health scan and application for two scans plus deletion.
+Current-v2 also bounds global known inventory/schema observations to 250,000 rows
+and 64 MiB before reference materialization. A private digest binds schema,
+Session-owned/retained legacy rows, referenced and unreferenced blobs, placement,
+recognized reset/binding/migration KV and migration rows. It omits credential and
+arbitrary global KV values. Under-lock capture compares the digest as well as IDs
+and displayed statistics, so unrelated known dependency changes can stale a plan.
+Dependency/cascade scans add work beyond health scans within the same finite
+phase budget; a large inventory can refuse a small scoped selection.
 
 Without `--yes`, both stdin and stdout must be terminals after preview. Only
 exact lowercase `y` authorizes a remaining mutation; other input, EOF,
@@ -149,6 +166,23 @@ validates table and page structure but omits the full index/table consistency
 work of `integrity_check`; suspected index corruption requires a full offline
 SQLite integrity check before pruning.
 
+Current-v2 deletion owns only selected current Session rows/children, matching
+retained legacy rows, Session aggregate events/watermarks, exact reset-cutoff KV,
+and referenced instruction blobs whose entire known holder set is selected.
+Initial/current maps and retained update/fork hashes are inspected across all
+Projects, including history belonging to confirmed deleted aggregates. Unknown
+aggregate owners/versions, missing closure/blob/parent/boundary dependencies and
+duplicate-key reference JSON refuse. Retained legacy parent links and actual
+inbound FK relationships (including metadata tables) must not cascade outside the
+reviewed ownership set. Selection never expands, survivor references never change.
+Inline entries and arbitrary JSON strings do not create hash references. Project,
+workspace, worktree, directory binding, global configuration/credential rows,
+unreferenced blobs and dormant legacy-only Sessions remain intact. Surviving
+projection baselines, sequence reservations/owners and optional tails are retained
+without prefix synthesis or replay. Historical dependency validation is
+conservative: a deleted aggregate's fork still requires its recorded parent and
+boundary when admitting pruning.
+
 `--estimate-size` prints projected deleted logical bytes and projected total
 logical database bytes after prune in the preview, then committed logical values
 after success. Ordinary deletion frees reusable SQLite space but normally does
@@ -162,6 +196,11 @@ repeated, and directs recovery through `prune --vacuum-only`. Vacuum-only mode
 accepts no selector, project scope, estimate, or `--vacuum`; it emits a dedicated
 preview, requires the normal authorization, revalidates without selecting or
 deleting sessions, and bounds compaction with its own timeout window.
+Post-commit vacuum interruption follows the same committed-outcome/operational
+failure contract. Before-commit interruption rolls back and propagates. V2 deleted
+logical bytes describe actual removed row payload, excluding surviving shared
+dependencies; database totals count every non-system table's payload. They exclude
+SQLite physical overhead and are not physical/reclaimable-byte predictions.
 
 ### Prune operational failure detail
 
@@ -197,6 +236,12 @@ Secondary cleanup errors retain their numeric detail without replacing primary
 vacuum failures or an already committed outcome.
 
 ## Staged prune timestamp profile
+
+This profile remains legacy-only. New current-v2 jobs refuse before allocation;
+resumed source-schema admission also refuses current-v2 indicators. Direct pruning
+admission does not authorize legacy timestamp selection, catch-up or cutover for
+current v2. Existing v1 timestamp residual and operator-owned quiescence below
+remain unchanged; no staged-v2 parity or new cleanup/install admission is claimed.
 
 The opt-in human-only grammar is:
 

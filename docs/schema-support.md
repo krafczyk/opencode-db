@@ -1,4 +1,4 @@
-# Schema, dependency inventory, transfer and move support (U25–U26, U36)
+# Schema, dependency inventory, transfer, move and prune support (U25–U26, U36–U37)
 
 This is the standalone tool's R18–R19 schema boundary. It does not change native
 OpenCode validation or constitute actual-binary migration/adoption evidence.
@@ -54,6 +54,17 @@ session_id=...)`, `project_logical_sizes(connection)`, and
 and raise `SchemaError` for unsupported/incomplete ownership; SQLite read failures
 remain SQLite errors. They perform no SQL writes and require a caller-owned
 consistent read transaction. Inspection maps refusals to `InspectionError`.
+
+`schema.session_logical_sizes` additionally accepts keyword-only
+`check_deadline: Callable[[], None] | None = None`. This zero-argument cooperative
+callback is checked within session inventory, sequence/reference scans,
+per-session estimates, ancestor traversal and closure byte/reference aggregation.
+Callback exceptions propagate unchanged; omission retains existing read-only
+results and refusal ordering. Callers own SQLite progress handling; the callback
+does not preempt individual SQL statements or JSON decoding. The prune-module
+`session_logical_sizes(..., deadline=...)` forwards its existing absolute
+`time.monotonic()` deadline check and raises `PruneOperationalError` on expiry
+within those Python loops, rather than waiting for all closures to finish.
 
 Bytes are SQLite's `length(CAST(value AS BLOB))` for every non-NULL stored value.
 This includes numeric textual representations, not SQLite record/page storage.
@@ -292,14 +303,84 @@ actual-binary migration acceptance. Source pin and field authority are the same
 as below, additionally `session-inbox.ts`, `session-message.ts`, `worktree.ts`,
 `workspace/driver.ts` and `session/message-updater.ts`.
 
+## Direct pruning and vacuum (U37)
+
+Public `prune.plan_prune(PruneRequest, now_ms=...)` returns an immutable reviewed
+plan from a bounded `mode=ro` snapshot. `apply_prune_plan(plan)` re-captures under
+`BEGIN IMMEDIATE`, refuses stale IDs/statistics or v2 dependency evidence, and
+commits only authorized ownership. `prune_sessions(database, ...)` composes those
+APIs for already-authorized callers. They return `PruneOutcome` aggregate counts
+and requested logical/physical estimates; they raise bounded `PruneError` refusals
+or `PruneOperationalError` failures. `PruneCommittedError.outcome` records deletion
+already committed before later failure/interruption. These APIs do not start
+OpenCode, discover processes, run migration/replay or coordinate shutdown.
+
+The internal `prune_v2` adapter reuses this module's ownership/ancestor/estimate
+inventory but owns **separate prune admission**. Legacy transfer's validator and
+the cleanup/install guards are unchanged. Current-v2 identity, Project scope and
+timestamps come only from `session_v2`; stale legacy duplicates are historical.
+Count and time semantics, confirmation, candidate/ID bounds, per-phase deadlines,
+foreign-key enforcement, under-lock freshness, atomic rollback and independent
+post-commit vacuum-only retry retain the existing public protocol.
+
+Size targets retain a newest prefix by **union closure** bytes, including shared
+blobs/placement/ancestors once. They are not sums of overlapping session estimates.
+The public prune-module estimate wrappers also delegate current-v2 estimates to
+the shared read-only schema primitives. Prune preview/outcome deleted bytes instead
+count only actually removable row payload: selected directly-owned state plus
+selected reset rows and exclusive referenced blobs, each once. Project/workspace/
+binding dependencies are retained and excluded from that delta. Database logical
+totals include all non-system table payload; physical page/index/freelist/WAL and
+record overhead remain excluded. No logical value predicts disk recovery.
+
+Deletion removes selected `session_v2` and direct children, matching retained
+legacy Session/message/part/todo/share rows, selected Session events/watermarks and
+exact reset cutoffs. Parent/fork dependencies from unselected current or legacy
+Sessions and retained created/forked facts—including deleted aggregate histories—
+refuse before persistent DML. Actual inbound FKs cannot cascade into an unselected
+owner or metadata row. The tool does not expand selection or rewrite references.
+
+Blob holders include all current initial/current maps and **all** supported
+retained instruction-update/fork facts across Projects, even if their aggregate is
+confirmed deleted. A selected-used hash is deleted only with no surviving holder;
+unreferenced blobs remain. Missing hashes, unknown aggregate ownership/event or
+schema versions, duplicate-key reference JSON and incomplete closure refuse even
+for zero selection. Deleted-aggregate fork facts conservatively require the parent
+and recorded boundary too. `removed` is a delta tombstone; inline instruction
+entries, arbitrary JSON/opaque strings and external files are not reference APIs.
+
+Projects, workspace/worktree/binding rows, migration state, dormant legacy-only
+Sessions and global credentials/configuration never enter deletion ownership.
+Survivor baselines, reserved watermark/owner and optional/gapped tails stay exact;
+no event prefix or replay is invented. Global known inventory/schema capture is
+capped at 250,000 observations / 64 MiB before materializing reference JSON. Its
+private digest includes known Session/legacy, blob, placement, recognized KV and
+migration observations, so unrelated changes can stale a scoped preview and large
+global state can refuse small selections. Global credential/arbitrary KV values
+are not captured. Current-v2 dependency/cascade scans share the public phase
+budgets in addition to health scans.
+
+`test_v2_prune.py` and the public CLI process test in `test_cli.py` use synthetic
+real SQLite. They cover selection/union/removable-byte boundaries, all known
+survivor/history hash holders, preserved global/legacy state, ownership/reference
+refusals, freshness, interruption/late rollback and post-commit vacuum recovery.
+The vacuum failure test executes real SQLite `VACUUM` with its internal ATTACH
+denied by a fixture authorizer, then retries only vacuum and checks surviving rows.
+This establishes the changed tool boundary, not native startup/replay/migration
+or private-data acceptance. Authoritative installed-wheel acceptance is recorded
+below separately from these source fixtures.
+
 ## Other mutation boundary
 
 Schema recognition does not grant mutation admission. Current-v2 indicators
-still explicitly refuse native and staged prune,
-vacuum-only, and cleanup preview/candidate installation. Cleanup uses
+still explicitly refuse staged prune/timestamp catch-up and cleanup
+preview/candidate installation. New v2 staged jobs refuse before allocation and
+resumed source-schema checks refuse before legacy selection/cutover. Existing v1
+staged behavior, timestamp-only residual and operator-owned quiescence remain;
+v2 staged parity is not claimed. Cleanup uses
 `v2_cleanup_unsupported`; other operations provide a bounded v2-not-supported
 refusal. Existing retained installation recovery/rollback remains byte-evidence
-based; no new v2 recovery capability is claimed. U37/U27 own those ports. U26
+based; no new v2 cleanup recovery capability is claimed. U27 owns that port. U26
 transfer remains placement-preserving and refuses relocation/mixed-family conversion.
 
 ## Fixture/source provenance and verification
@@ -403,3 +484,24 @@ Receipts are under `/tmp/opencode-db-v1/u36/runs/hc36full01`, `hc36compile01`
 and `hc36wheel01`. Source-backed optional-tail characterization remains distinct
 from actual native replay/migration; later cleanup, pruning and adoption gates
 are not established by these move observations.
+
+U37 authoritative acceptance passed **322 tests** with default warnings and
+compiled **49 Python files** outside the checkout. SQLite `ResourceWarning`
+output remains recorded. Nine review lenses and independent validation identified
+one deadline gap in the public v2 session estimator. A controlled-clock ancestor
+regression failed before the fix; cooperative inventory/closure checks now stop
+with the existing operational error, while callers omitting the optional callback
+retain their prior read-only behavior. Review coverage suggestions remain distinct
+from demonstrated defects. A simplification pass reuses the existing single-Project
+closure estimator and removes an unused import without changing deletion admission.
+
+Actual offline wheel installation passed both v1/v2 CLI pruning, confirmation and
+zero-selection preservation, real SQLite vacuum failure after committed deletion,
+vacuum-only recovery, preserved metadata/credentials and explicit v2 staged refusal.
+The initial installed-smoke fixture assumed a v2-only workspace table existed in
+v1; its table comparison was corrected and the failed receipt retained. Measured
+wheel `opencode_db-0.1.0-py3-none-any.whl` has SHA-256
+`9a7d811bd8d97796347c83376948c3e44587f7fdc37208461bb0272fa9989f37`.
+Final receipts are under `/tmp/opencode-db-v1/u37/runs/hc37resume-full`,
+`hc37resume-compile` and `hc37resume-wheel-final`. These results do not establish
+native migration, private-data acceptance or later release/adoption gates.

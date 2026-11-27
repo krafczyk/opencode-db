@@ -1,7 +1,7 @@
 """Prune complete known session state from one explicitly selected SQLite database.
 
-The public operation uses the current session-owned table map from
-``transfer``. It estimates logical payload bytes without rendering row content,
+The public operation uses the guarded legacy table map or separate current-v2
+prune adapter with shared read-only closure. It estimates logical bytes without rendering row content,
 refuses incomplete or unknown session-linked schemas, and changes only the
 selected existing database in one immediate transaction.
 """
@@ -29,6 +29,7 @@ from .transfer import (
     _quote,
     _validate_session_schema,
 )
+from . import prune_v2
 
 _MAX_VALUE = (1 << 63) - 1
 _MAX_NUMERIC_DIGITS = len(str(_MAX_VALUE))
@@ -158,7 +159,9 @@ class PrunePreview:
     ``sessions_to_prune`` and ``sessions_to_keep`` are scoped counts;
     ``oldest_surviving_session_updated`` is the retained scoped minimum or
     ``None``.  Projected logical fields are populated only when size estimates
-    were requested.  Constructing the value performs no I/O or mutation.
+    were requested. V2 deleted bytes count removable rows once, excluding retained
+    shared placement/blobs; they do not predict physical disk recovery.
+    Constructing the value performs no I/O or mutation.
     """
 
     sessions_to_prune: int
@@ -173,7 +176,10 @@ class PruneEvidence:
     """Capture immutable private selection and displayed evidence from one snapshot.
 
     ``selected_session_ids`` is retained only for exact writer-side freshness
-    comparison and is intentionally omitted from representations. ``now_ms`` is
+    comparison and is intentionally omitted from representations. Current-v2
+    ``dependency_digest`` binds bounded ownership observations and ``blob_hashes``
+    records exclusively removable hashes; neither grants other mutation admission.
+    ``now_ms`` is
     the sole clock captured for time-based ``keep_newest`` planning and is
     otherwise ``None``. The value neither authorizes nor performs a mutation.
     """
@@ -181,6 +187,8 @@ class PruneEvidence:
     now_ms: int | None
     selected_session_ids: tuple[str, ...] = field(repr=False)
     preview: PrunePreview
+    dependency_digest: str | None = field(default=None, repr=False)
+    blob_hashes: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -290,8 +298,9 @@ def session_logical_bytes(connection: sqlite3.Connection, session_id: str) -> in
     """Estimate one complete session's known owned-row payload bytes.
 
     Parameters: ``connection`` has passed :func:`validate_session_schema` and
-    ``session_id`` is an exact session identifier. Returns the sum of byte lengths
-    of every non-NULL column value in the session row and all known child rows;
+    ``session_id`` is an exact session identifier. Returns known closure bytes;
+    current-v2 includes shared/history/ancestor dependencies (not removable bytes).
+    Legacy sums non-NULL column values in the session and all known child rows;
     SQLite record headers, pages, indexes, freelist, and WAL bytes are excluded.
     Raises :class:`PruneError` for malformed schema metadata. It reads only
     aggregate byte lengths and does not render persisted values.
@@ -311,13 +320,25 @@ def session_logical_sizes(
 
     Parameters: ``connection`` has passed :func:`validate_session_schema`, and
     optional exact project/session IDs restrict the selected session rows, and
-    ``deadline`` optionally bounds internal aggregate loops. Returns every
+    ``deadline`` is an optional absolute ``time.monotonic()`` expiry bounding
+    internal aggregate, inventory and ancestor traversal loops. Returns every
     matching session ID mapped to its complete known logical byte estimate. Each
-    owned table is aggregated once, so listing many estimates does not issue one
-    query per session. Raises :class:`PruneError` for malformed ownership data
+    legacy owned table is aggregated once. Current-v2 delegates to shared read-only
+    closure estimates, including ancestors and shared/history dependencies; those
+    estimates are not removable bytes. Raises :class:`PruneError` for malformed ownership data
     or :class:`PruneOperationalError` when the supplied deadline expires; it
     does not mutate or render persisted values.
     """
+    if prune_v2.is_current(connection):
+        from .schema import SchemaError, session_logical_sizes as estimate
+        try:
+            _check_prune_deadline(deadline)
+            result = estimate(connection, project_id=project_id, session_id=session_id,
+                              check_deadline=(lambda: _check_prune_deadline(deadline)) if deadline is not None else None)
+            _check_prune_deadline(deadline)
+            return result
+        except SchemaError as error:
+            raise PruneError(str(error)) from error
     filters: list[str] = []
     parameters: list[object] = []
     if project_id is not None:
@@ -376,9 +397,16 @@ def project_logical_bytes(connection: sqlite3.Connection, project_id: str) -> in
 
     Parameters: ``connection`` has passed :func:`validate_session_schema` and
     ``project_id`` is exact. Returns the sum of :func:`session_logical_bytes` for
-    matching session rows. It reads aggregate lengths and session identifiers but
+    matching legacy rows; current-v2 unions overlapping closures once. It reads
+    aggregate lengths and session identifiers but
     does not output row content or mutate the database.
     """
+    if prune_v2.is_current(connection):
+        from .schema import SchemaError, project_logical_bytes as estimate
+        try:
+            return estimate(connection, project_id)
+        except SchemaError as error:
+            raise PruneError(str(error)) from error
     return sum(session_logical_sizes(connection, project_id=project_id).values())
 
 
@@ -387,9 +415,17 @@ def project_logical_sizes(connection: sqlite3.Connection) -> dict[str, int]:
 
     Parameters: ``connection`` has passed :func:`validate_session_schema`.
     Returns all exact project IDs mapped to the sum of their session estimates,
-    including zero for projects without sessions. Raises :class:`PruneError` for
+    including zero for projects without sessions. V2 unions shared dependencies
+    once per Project; these are closure estimates, not removable/disk bytes.
+    Raises :class:`PruneError` for
     malformed or ambiguous ownership and performs no mutation.
     """
+    if prune_v2.is_current(connection):
+        from .schema import SchemaError, project_logical_sizes as estimate
+        try:
+            return estimate(connection)
+        except SchemaError as error:
+            raise PruneError(str(error)) from error
     project_rows = connection.execute("SELECT id FROM project ORDER BY id").fetchall()
     if any(
         len(row) != 1 or not isinstance(row[0], str) or not row[0]
@@ -428,15 +464,18 @@ def project_logical_sizes(connection: sqlite3.Connection) -> dict[str, int]:
 
 
 def validate_session_schema(connection: sqlite3.Connection) -> None:
-    """Require the legacy mutation schema needed for prune estimates/deletes.
+    """Require the operation-specific legacy or current-v2 prune schema.
 
     Parameters: ``connection`` is an open selected SQLite database. Returns
     ``None`` after requiring all current transfer-owned tables, rejecting unknown
     session-linked tables or triggers, and requiring session timestamps. Raises
-    :class:`PruneError` for unsupported schema, including unported current v2;
-    it does not mutate the database. Read-only cross-family inspection estimates
-    are separately available from :mod:`opencode_db.schema`.
+    :class:`PruneError` for unsupported schema. Current-v2 uses separate closed
+    admission; complete reference validation occurs inside planning/application.
+    This reads metadata only and does not authorize staged/cleanup/transfer paths.
     """
+    if prune_v2.is_current(connection):
+        prune_v2.validate(connection)
+        return
     try:
         _validate_session_schema(connection, archive=False)
         columns = _columns(connection, "session")
@@ -480,6 +519,9 @@ def prune_sessions(
     It enables foreign keys, validates integrity before and after deletion,
     deletes known child rows and session rows atomically, and rolls back all
     uncommitted changes. Vacuum, when requested, runs only after that commit.
+    Current-v2 uses authoritative current identity/timestamps, union-closure size
+    selection, exclusive referenced-blob removal and retained-parent refusal.
+    Shared placement/Project/global rows and unreferenced blobs stay intact.
     """
     reviewed = plan_prune(
         PruneRequest(
@@ -568,10 +610,12 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
     instructs the caller to rerun before any deletion; raises
     :class:`PruneOperationalError` for bounded writer, SQLite, deadline, or
     cleanup failures; and raises :class:`PruneCommittedError` if post-commit
-    work fails. It opens SQLite ``mode=rw`` and acquires a writer transaction
+    work fails or is interrupted after deletion committed. It opens SQLite ``mode=rw`` and acquires a writer transaction
     only after review. A normal request deletes known selected state after exact
     revalidation; vacuum-only mode revalidates without selecting or deleting rows.
-    Every uncommitted change is rolled back.
+    V2 additionally binds bounded schema/ownership/reference observations and
+    refuses survivor parent/fork or outside-selection cascade dependencies before
+    writes. Every uncommitted change is rolled back.
     """
     if not isinstance(reviewed, ReviewedPrunePlan):
         raise PruneError("prune reviewed plan is malformed")
@@ -617,28 +661,33 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
         if deleted_ids:
             phase = "selection"
             _prepare_selection(connection, deleted_ids, deadline)
-            _refuse_retained_session_children(connection)
-            _check_prune_deadline(deadline)
-            _refuse_cross_boundary_session_foreign_keys(connection)
-            _check_prune_deadline(deadline)
-            for table in CHILD_SESSION_TABLES:
-                phase = "deleting_children"
+            if current.dependency_digest is not None:
+                phase = "deleting_v2_state"
+                inventory = prune_v2.capture(connection, deadline)
+                prune_v2.delete(connection, inventory, deleted_ids, current.blob_hashes, deadline)
+            else:
+                _refuse_retained_session_children(connection)
                 _check_prune_deadline(deadline)
-                selector = SESSION_SELECTOR_COLUMNS[table]
-                connection.execute(
-                    f"DELETE FROM {_quote(table)} WHERE {_quote(selector)} "
-                    f"IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
-                )
-            _check_prune_deadline(deadline)
-            phase = "deleting_sessions"
-            deleted_sessions = connection.execute(
-                f"DELETE FROM session WHERE id IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
-            ).rowcount
-            if deleted_sessions != len(deleted_ids):
-                raise PruneError("session deletion did not match selected sessions")
+                _refuse_cross_boundary_session_foreign_keys(connection)
+                _check_prune_deadline(deadline)
+                for table in CHILD_SESSION_TABLES:
+                    phase = "deleting_children"
+                    _check_prune_deadline(deadline)
+                    selector = SESSION_SELECTOR_COLUMNS[table]
+                    connection.execute(
+                        f"DELETE FROM {_quote(table)} WHERE {_quote(selector)} "
+                        f"IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
+                    )
+                _check_prune_deadline(deadline)
+                phase = "deleting_sessions"
+                deleted_sessions = connection.execute(
+                    f"DELETE FROM session WHERE id IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
+                ).rowcount
+                if deleted_sessions != len(deleted_ids):
+                    raise PruneError("session deletion did not match selected sessions")
             _check_prune_deadline(deadline)
             phase = "post_delete_validation"
-            _validate_for_prune(connection)
+            _validate_for_prune(connection, deadline=deadline)
             _check_prune_deadline(deadline)
             phase = "size_estimation"
             logical_database_bytes = (
@@ -682,7 +731,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 _install_prune_deadline(connection, vacuum_deadline)
                 physical_database_bytes = _vacuum(connection)
                 _check_prune_deadline(vacuum_deadline)
-            except (PruneError, sqlite3.Error) as error:
+            except (PruneError, sqlite3.Error, KeyboardInterrupt) as error:
                 timed_out = time.monotonic() >= vacuum_deadline
                 if committed:
                     failure = "vacuum timed out" if timed_out else "vacuum failed"
@@ -699,6 +748,15 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
             outcome = replace(outcome, physical_database_bytes=physical_database_bytes)
         return outcome
     except PruneCommittedError:
+        raise
+    except KeyboardInterrupt as error:
+        if committed:
+            assert outcome is not None
+            retry = '; rerun with --vacuum-only' if _vacuum_requested(reviewed.request) else ''
+            raise PruneCommittedError(
+                'sessions were pruned but post-commit work was interrupted; do not repeat the prune request' + retry,
+                outcome,
+            ) from error
         raise
     except PruneError as error:
         if committed:
@@ -854,34 +912,44 @@ def _evaluate_prune(
 ) -> PruneEvidence:
     """Collect exactly the selection and preview evidence under one connection view."""
     _check_prune_deadline(deadline)
-    _validate_for_prune(connection)
+    inventory = _validate_for_prune(connection, deadline=deadline)
     _check_prune_deadline(deadline)
     if selector.name == "vacuum_only":
-        return PruneEvidence(None, (), PrunePreview(0, 0, None, None, None))
-    _validate_global_session_ids(connection)
+        return PruneEvidence(
+            None, (), PrunePreview(0, 0, None, None, None),
+            inventory.digest if inventory is not None else None,
+        )
+    session_table = 'session_v2' if inventory is not None else 'session'
+    _validate_global_session_ids(connection, session_table=session_table)
     if request.project_id is not None:
         _require_project(connection, request.project_id)
     _check_prune_deadline(deadline)
     candidates, evidence_bytes = _candidate_sessions(
-        connection, request.project_id, deadline
+        connection, request.project_id, deadline, session_table=session_table
     )
     logical_sizes = (
         session_logical_sizes(
             connection, project_id=request.project_id, deadline=deadline
         )
-        if selector.name == "target_size" or request.estimate_size
+        if inventory is None and (selector.name == "target_size" or request.estimate_size)
         else None
     )
     if logical_sizes is not None:
         _validate_logical_size_evidence(
             candidates, logical_sizes, evidence_bytes, deadline
         )
-    deleted_ids = tuple(
-        _select_deleted_ids(
-            candidates, selector, logical_sizes, now_ms=now_ms, deadline=deadline
+    if inventory is not None and selector.name == 'target_size':
+        deleted_ids = inventory.target_selection(candidates, selector.value, deadline)
+    else:
+        deleted_ids = tuple(
+            _select_deleted_ids(
+                candidates, selector, logical_sizes, now_ms=now_ms, deadline=deadline
+            )
         )
-    )
     selected = set(deleted_ids)
+    blobs = inventory.deleted_blobs(selected) if inventory is not None else ()
+    if inventory is not None:
+        prune_v2.preflight(connection, inventory, deleted_ids, blobs, deadline)
     oldest_survivor: int | None = None
     for session_id, updated in reversed(candidates):
         _check_prune_deadline(deadline)
@@ -891,8 +959,11 @@ def _evaluate_prune(
     deleted_bytes: int | None = None
     database_after: int | None = None
     if request.estimate_size:
-        assert logical_sizes is not None
-        deleted_bytes = sum(logical_sizes[session_id] for session_id in deleted_ids)
+        if inventory is not None:
+            deleted_bytes = inventory.deleted_bytes(connection, selected, blobs, deadline)
+        else:
+            assert logical_sizes is not None
+            deleted_bytes = sum(logical_sizes[session_id] for session_id in deleted_ids)
         _check_prune_deadline(deadline)
         database_total = database_logical_bytes(connection, deadline=deadline)
         if database_total < deleted_bytes:
@@ -908,6 +979,8 @@ def _evaluate_prune(
             deleted_bytes,
             database_after,
         ),
+        inventory.digest if inventory is not None else None,
+        blobs,
     )
 
 
@@ -934,6 +1007,8 @@ def _same_reviewed_evidence(expected: PruneEvidence, current: PruneEvidence) -> 
     return (
         expected.selected_session_ids == current.selected_session_ids
         and expected.preview == current.preview
+        and expected.dependency_digest == current.dependency_digest
+        and expected.blob_hashes == current.blob_hashes
     )
 
 
@@ -1041,9 +1116,10 @@ def _open_prune_read_connection(path: Path) -> sqlite3.Connection:
         raise PruneOperationalError("database could not be opened in SQLite ro mode") from error
 
 
-def _validate_for_prune(connection: sqlite3.Connection) -> None:
+def _validate_for_prune(connection: sqlite3.Connection, *, deadline: float | None = None):
     _validate_prune_database_health(connection)
     validate_session_schema(connection)
+    return prune_v2.capture(connection, deadline) if prune_v2.is_current(connection) else None
 
 
 def _validate_prune_database_health(connection: sqlite3.Connection) -> None:
@@ -1080,12 +1156,13 @@ def _require_project(connection: sqlite3.Connection, project_id: str) -> None:
 
 
 def _candidate_sessions(
-    connection: sqlite3.Connection, project_id: str | None, deadline: float | None = None
+    connection: sqlite3.Connection, project_id: str | None, deadline: float | None = None,
+    *, session_table: str = 'session',
 ) -> tuple[list[tuple[str, int]], int]:
     where = "WHERE project_id = ?" if project_id is not None else ""
     parameters: tuple[object, ...] = (project_id,) if project_id is not None else ()
     rows = connection.execute(
-        f"SELECT id, time_updated FROM session {where} "
+        f"SELECT id, time_updated FROM {_quote(session_table)} {where} "
         f"ORDER BY time_updated DESC, id ASC LIMIT {_MAX_PRUNE_CANDIDATES + 1}",
         parameters,
     )
@@ -1109,7 +1186,7 @@ def _candidate_sessions(
     return candidates, evidence_bytes
 
 
-def _validate_global_session_ids(connection: sqlite3.Connection) -> None:
+def _validate_global_session_ids(connection: sqlite3.Connection, *, session_table: str = 'session') -> None:
     """Refuse non-unique session IDs before any project-scoped delete selection.
 
     Session rows can be project-scoped while the destructive predicate is the
@@ -1117,7 +1194,7 @@ def _validate_global_session_ids(connection: sqlite3.Connection) -> None:
     combination where one selected ID could delete a row from another project.
     """
     duplicate = connection.execute(
-        "SELECT 1 FROM session GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
+        f"SELECT 1 FROM {_quote(session_table)} GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
     ).fetchone()
     if duplicate is not None:
         raise PruneError("session IDs are not globally unique")

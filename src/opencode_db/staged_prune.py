@@ -134,7 +134,8 @@ def create_job(request: PruneRequest) -> StageJob:
     ``request`` supplies the existing retention policy and explicit private local
     work root. Returns a new StageJob; raises PruneError on unsupported selection
     and OS/target errors on allocation. Creates only versioned job metadata and a
-    separate rollback-journal state database under --work-dir.
+    separate rollback-journal state database under --work-dir. Current-v2 sources
+    explicitly refuse before job allocation: timestamp catch-up remains legacy.
     """
     policy = {name: getattr(request, name) for name in (
         "project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only",
@@ -145,6 +146,8 @@ def create_job(request: PruneRequest) -> StageJob:
     root = validate_work_directory(request.work_dir)
     admit_scratch(root, 0, 8)
     target = resolve_target(request.database, work_dir=str(root))
+    with _source(target.path, Budget(request.timeout_seconds)) as source:
+        _refuse_v2_staging(source)
     wal = Path(str(target.path) + "-wal")
     source_bytes = target.path.stat().st_size + (wal.stat().st_size if wal.is_file() else 0)
     required = max(source_bytes * 2 + 1024 * 1024, 1024 * 1024)
@@ -653,6 +656,7 @@ def _columns(connection, table):
 
 
 def _schema(connection):
+    _refuse_v2_staging(connection)
     rows = connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
     if len(rows) > 512 or sum(len(str(value).encode("utf-8")) for row in rows for value in row) > 2 * 1024 * 1024:
         raise PruneError("staged schema exceeds supported bounds")
@@ -679,6 +683,15 @@ def _schema(connection):
         for record in sorted(records):
             digest.update(_cell(record))
     return digest.hexdigest()
+
+
+def _refuse_v2_staging(connection):
+    """Keep split-v2 sources outside legacy timestamp selection and cutover."""
+    from .schema import SchemaError, refuse_v2_mutation
+    try:
+        refuse_v2_mutation(connection)
+    except SchemaError as error:
+        raise PruneError('current v2 staged prune/catch-up is not supported; use direct prune') from error
 
 
 def _versions(connection, budget):

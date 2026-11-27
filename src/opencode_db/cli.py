@@ -1657,12 +1657,15 @@ def _help_text(values: Sequence[str]) -> str:
             "Legacy imports retain target remapping. All imported session rows commit atomically."
         ),
         "prune": (
+            "Direct prune/vacuum supports known legacy and current-v2 databases. V2 uses current\n"
+            "session_v2 ownership, union-closure size targets and survivor-safe blob deletion.\n"
             "Preview fields: sessions_to_prune, sessions_to_keep, "
             "oldest_surviving_session_updated, and optional projected logical bytes.\n"
             "--yes bypasses only the prompt; zero matches skip confirmation unless "
             "--vacuum remains. --vacuum-only compacts without deleting sessions, and "
             "stale previews refuse with instructions to rerun.\n"
-            "--staged keeps the WAL source usable and prunes a private copy; it requires --work-dir.\n"
+            "--staged is legacy-only; current-v2 staged prune/catch-up refuses. It keeps the WAL\n"
+            "source usable and prunes a private copy; it requires --work-dir.\n"
             "--progress reports staged phases. Staged phases default to 86400 seconds.\n"
             "Use prune update for timestamp-only catch-up; unchanged-timestamp edits may be missed.\n"
             "Stop OpenCode before update --install or rollback; the tool does not coordinate shutdown."
@@ -1698,7 +1701,7 @@ def _help_text(values: Sequence[str]) -> str:
         "Initial source capture must finish first; partial capture is not resumable.\n"
     )
     if command.startswith("prune ") and command in synopses:
-        return synopses[command] + "\nTimestamp-only sync can miss edits without activity changes. Stop OpenCode for --install/rollback.\n"
+        return synopses[command] + "\nStaged pruning is legacy-only; current-v2 catch-up refuses. Timestamp-only sync can miss edits without activity changes. Stop OpenCode for --install/rollback.\n"
     if values and values[0] in top_level:
         selected = values[0]
         detail = (f"\n{details[selected]}" if selected in details else "") + (
