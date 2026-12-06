@@ -588,13 +588,20 @@ use WAL; the tool never changes its journal policy or adds source tables/trigger
 Run it on the same machine/context as the source users and resume on the creating
 host; it does not coordinate writers across cluster nodes.
 
-Example retaining the newest 1000 sessions (replace that selector with your
-existing policy):
+**Keep `--db` pointed at the original database throughout preparation, updates
+and installation.** Let `--staged` make the local copy: a manually copied and
+pruned database does not have the original session-ID/timestamp baseline needed
+by `prune update`. `--work-dir` selects local storage for the tool-managed copy
+and its sync state, not a different source database.
+
+Example targeting 8 GiB of retained logical session data (replace that selector
+with your existing policy). The same three-step walkthrough is available in
+`opencode-db prune --help` and `opencode-db prune update --help`:
 
 ```bash
 mkdir -m 700 /absolute/large-local/opencode-db-work
 opencode-db prune --db /absolute/path/opencode.db \
-  --keep-newest 1000 --vacuum --staged \
+  --target-size 8GiB --vacuum --staged \
   --work-dir /absolute/large-local/opencode-db-work --yes --progress
 ```
 
@@ -640,7 +647,7 @@ For final cutover, **stop OpenCode and other source clients**, then run:
 ```bash
 opencode-db prune update --db /absolute/path/opencode.db \
   --work-dir /absolute/large-local/opencode-db-work \
-  --operation prune-YYYYMMDDTHHMMSSZ-HEX --install --progress
+  --operation prune-YYYYMMDDTHHMMSSZ-HEX --install --yes --progress
 ```
 
 This performs a final timestamp catch-up, verifies/seals the pruned image, stages

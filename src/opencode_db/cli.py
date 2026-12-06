@@ -1668,6 +1668,31 @@ def _help_text(values: Sequence[str]) -> str:
             + (" [--timeout-seconds N] [--progress]" if action in {"update", "rollback"} else "")
             + (" [--install] [--yes]" if action == "update" else "")
         )
+    staged_help = (
+        "Staged local prune, catch-up and installation (example target: 8GiB):\n"
+        "  Keep --db pointed at the ORIGINAL database in every command.\n"
+        "  --staged makes a consistent local copy and records the update baseline;\n"
+        "  do not manually copy the database first or point --db at the local copy.\n"
+        "  Set DB to the original absolute path and WORK to an existing mode-0700\n"
+        "  local directory with room for the copy, sync state and SQLite work:\n"
+        "    DB=\"/absolute/path/to/original/opencode.db\"\n"
+        "    WORK=\"/absolute/path/to/local/work\"\n"
+        "  1. Prune and compact locally while OpenCode keeps using the original:\n"
+        "    opencode-db prune --db \"$DB\" --work-dir \"$WORK\" --target-size 8GiB --staged --vacuum --yes --progress\n"
+        "     Save the printed operation ID. Each staged phase defaults to 24 hours\n"
+        "     (86400 seconds); --timeout-seconds overrides the per-phase budget.\n"
+        "  2. After state: ready, catch up from the original; repeat as needed:\n"
+        "    opencode-db prune update --db \"$DB\" --work-dir \"$WORK\" --operation PRUNE_ID --progress\n"
+        "     Replace PRUNE_ID with the printed operation ID. This updates the local\n"
+        "     candidate; OpenCode can keep running and the original is not replaced.\n"
+        "  3. Stop OpenCode and other database clients, then catch up and install:\n"
+        "    opencode-db prune update --db \"$DB\" --work-dir \"$WORK\" --operation PRUNE_ID --install --yes --progress\n"
+        "     Only --install replaces the original; original files are retained for\n"
+        "     rollback. Start OpenCode separately after success.\n"
+        "  Catch-up uses session IDs and session.time_updated. Changed pruned sessions\n"
+        "  are restored; edits without activity-timestamp changes may be missed.\n"
+    )
+    details["prune"] += "\n\n" + staged_help.rstrip("\n")
     wal_help += (
         "Preview saves completed stages. If interrupted or timed out, use cleanup resume\n"
         "with its operation ID and the same --work-dir; registered local scratch is reused.\n"
@@ -1677,7 +1702,9 @@ def _help_text(values: Sequence[str]) -> str:
         "Initial source capture must finish first; partial capture is not resumable.\n"
     )
     if command.startswith("prune ") and command in synopses:
-        return synopses[command] + "\nTimestamp-only sync can miss edits without activity changes. Stop OpenCode for --install/rollback.\n"
+        return synopses[command] + "\nTimestamp-only sync can miss edits without activity changes. Stop OpenCode for --install/rollback.\n" + (
+            "\n" + staged_help if command == "prune update" else ""
+        )
     if values and values[0] in top_level:
         selected = values[0]
         detail = (f"\n{details[selected]}" if selected in details else "") + (
