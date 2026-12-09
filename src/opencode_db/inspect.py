@@ -17,6 +17,8 @@ import sqlite3
 import stat
 
 from .target import TargetError, select_default_database
+from .session_schema import resolve_layout, session_columns, session_relation
+from .transfer import TransferError
 from .prune import (
     PruneError,
     project_logical_bytes,
@@ -150,7 +152,10 @@ def inspect_database(
     Parameters: ``database`` is an existing absolute regular file, ``command``
     is ``list-projects``, ``show-project``, ``show-session``, or
     ``list-sessions``; detail commands require their exact identifier. Optional
-    estimate flags require the complete currently known session schema. Returns stable human-readable
+    estimate flags require a recognized complete session schema. Native V2
+    metadata wins over same-ID legacy rows; estimates include both physical
+    families. Native inboxes and projected assistant parts are rendered through
+    the existing content/privacy filters. Returns stable human-readable
     sections ending in a newline. Raises :class:`InspectionError` for malformed
     schemas/data or ambiguous/missing exact rows and
     :class:`InspectionOperationalError` for SQLite read failures. The function
@@ -164,6 +169,8 @@ def inspect_database(
         tables = _tables(connection)
         _require_table(tables, "project")
         _require_columns(connection, "project", {"id"})
+        if "session_v2" in tables:
+            resolve_layout(connection)
         _validate_database(connection)
         project_sizes: dict[str, int] = {}
         session_sizes: dict[str, int] = {}
@@ -245,7 +252,7 @@ def inspect_database(
                     )
             return "\n".join(lines) + "\n"
         raise InspectionError("inspection command is invalid")
-    except PruneError as error:
+    except (PruneError, TransferError) as error:
         raise InspectionError(str(error)) from error
     except (sqlite3.Error, OSError, ValueError, TypeError) as error:
         raise InspectionOperationalError("database inspection failed") from error
@@ -260,10 +267,15 @@ def _tables(connection: sqlite3.Connection) -> set[str]:
     ).fetchall()
     if any(len(row) != 1 or not isinstance(row[0], str) for row in rows):
         raise InspectionError("inspection schema is malformed")
-    return {row[0] for row in rows}
+    tables = {row[0] for row in rows}
+    if "session_v2" in tables:
+        tables.add("session")
+    return tables
 
 
 def _columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
+    if table == "session":
+        return session_columns(connection)
     rows = connection.execute(f"PRAGMA table_info({_quote(table)})").fetchall()
     columns = tuple(row[1] for row in rows if len(row) > 1 and isinstance(row[1], str))
     if not columns or len(columns) != len(rows) or len(columns) != len(set(columns)):
@@ -334,7 +346,7 @@ def _rows(
 ) -> list[dict[str, object]]:
     selected = ", ".join(_quote(column) for column in columns)
     records = connection.execute(
-        f"SELECT {selected} FROM {_quote(table)} {where} ORDER BY {_quote(order)}", parameters
+        f"SELECT {selected} FROM {session_relation(connection, columns) if table == 'session' else _quote(table)} {where} ORDER BY {_quote(order)}", parameters
     ).fetchall()
     if any(len(record) != len(columns) for record in records):
         raise InspectionError("inspection data is malformed")
@@ -401,6 +413,8 @@ def _render_workspace_directories(connection: sqlite3.Connection, project_id: st
         return []
     columns = _columns(connection, "workspace")
     if not {"project_id", "directory"} <= set(columns):
+        if "session_v2" in _tables(connection) and {"id", "provider", "binding"} <= set(columns):
+            return []
         raise InspectionError("inspection schema is incomplete")
     rows = _rows(
         connection,
@@ -469,7 +483,7 @@ def _session_summary_rows(
     parameters: tuple[object, ...] = (project_id,) if project_id is not None else ()
     selected = ", ".join(_quote(column) for column in columns)
     records = connection.execute(
-        f"SELECT {selected} FROM session {where} ORDER BY time_updated DESC, id ASC", parameters
+        f"SELECT {selected} FROM {session_relation(connection, columns)} {where} ORDER BY time_updated DESC, id ASC", parameters
     ).fetchall()
     if any(len(record) != len(columns) for record in records):
         raise InspectionError("inspection data is malformed")
@@ -556,6 +570,26 @@ def _v2_rows(connection: sqlite3.Connection, session_id: str) -> list[dict[str, 
         ids.add(message_id)
         if not isinstance(row["data"], str):
             raise InspectionError("inspection data is malformed")
+    if "session_part" in _tables(connection):
+        _require_columns(connection, "session_part", {"session_id", "message_id", "ordinal", "type", "data"})
+        parts = _rows(connection, "session_part", ("message_id", "ordinal", "type", "data"), "ordinal", "WHERE session_id=?", (session_id,))
+        grouped: dict[str, list[dict[str, object]]] = {}
+        positions: set[tuple[str, int]] = set()
+        for part in parts:
+            message_id = _string(part, "message_id")
+            if message_id not in ids or type(part["ordinal"]) is not int or (message_id, part["ordinal"]) in positions:
+                raise InspectionError("inspection data is malformed")
+            positions.add((message_id, part["ordinal"]))
+            content = _json_dict(part["data"])
+            content["type"] = _string(part, "type")
+            grouped.setdefault(message_id, []).append(content)
+        for row in rows:
+            if row["type"] == "assistant":
+                data = _json_dict(row["data"])
+                message_id = _string(row, "id")
+                if message_id in grouped or "content" not in data:
+                    data["content"] = grouped.get(message_id, [])
+                row["data"] = json.dumps(data)
     return rows
 
 
@@ -579,6 +613,8 @@ def _legacy_rows(connection: sqlite3.Connection, session_id: str) -> list[dict[s
 
 
 def _input_rows(connection: sqlite3.Connection, session_id: str) -> list[dict[str, object]]:
+    if "session_v2" in _tables(connection):
+        return _native_input_rows(connection, session_id)
     if "session_input" not in _tables(connection):
         return []
     columns = _columns(connection, "session_input")
@@ -603,6 +639,29 @@ def _input_rows(connection: sqlite3.Connection, session_id: str) -> list[dict[st
             raise InspectionError("inspection data is malformed")
         _prompt_text(row["prompt"])
     return rows
+
+
+def _native_input_rows(connection: sqlite3.Connection, session_id: str) -> list[dict[str, object]]:
+    """Normalize known V2 pending/inbox rows without rendering non-user payloads."""
+    result = []
+    tables = _tables(connection)
+    for table, payload, order in (("session_inbox", "payload", "enqueued_seq"), ("session_pending", "data", "admitted_seq")):
+        if table not in tables:
+            continue
+        required = {"id", "session_id", "type", payload, order}
+        _require_columns(connection, table, required)
+        for row in _rows(connection, table, tuple(sorted(required)), order, "WHERE session_id=?", (session_id,)):
+            _string(row, "id")
+            kind = _string(row, "type")
+            if type(row[order]) is not int or _string(row, "session_id") != session_id:
+                raise InspectionError("inspection data is malformed")
+            if kind == "user":
+                _prompt_text(row[payload])
+                prompt = row[payload]
+            else:
+                prompt = json.dumps({"text": f"[{kind}: present]"})
+            result.append({"id": row["id"], "session_id": session_id, "prompt": prompt, "promoted_seq": None})
+    return result
 
 
 def _render_transcripts(

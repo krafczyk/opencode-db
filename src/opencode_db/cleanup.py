@@ -696,20 +696,23 @@ def _recent_sessions(connection: sqlite3.Connection) -> list[dict[str, object]] 
     Parameters: ``connection`` is an open scratch candidate. Returns the four
     greatest ``time_updated`` non-archived sessions when ``time_archived`` is
     present; older compatible schemas fall back to the four greatest sessions.
-    Query failures and missing required columns return ``"unavailable"`` only
-    for the session summary.
+    Native V2 metadata takes precedence over matching legacy IDs. Query failures
+    and missing required columns return ``"unavailable"`` only for the summary;
+    schema recognition never changes the recovery classification or candidate.
     """
     required = {"id", "title", "project_id", "time_updated"}
-    if not _has_columns(connection, "session", required):
-        return "unavailable"
-    columns = _columns(connection, "session")
-    query = "SELECT id, title, project_id, time_updated FROM session"
-    if "time_archived" in columns:
-        query += " WHERE time_archived IS NULL"
-    query += " ORDER BY time_updated DESC, id ASC LIMIT 4"
+    from .session_schema import session_columns, session_relation
+    from .transfer import TransferError
     try:
+        columns = session_columns(connection)
+        if not required <= set(columns):
+            return "unavailable"
+        query = f"SELECT id, title, project_id, time_updated FROM {session_relation(connection)}"
+        if "time_archived" in columns:
+            query += " WHERE time_archived IS NULL"
+        query += " ORDER BY time_updated DESC, id ASC LIMIT 4"
         rows = connection.execute(query).fetchall()
-    except sqlite3.Error:
+    except (sqlite3.Error, TransferError):
         return "unavailable"
     sessions: list[dict[str, object]] = []
     for session_id, title, project_id, updated in rows:

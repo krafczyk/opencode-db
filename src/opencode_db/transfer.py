@@ -39,7 +39,7 @@ SESSION_SELECTOR_COLUMNS = {
 """Column binding each transferred table row to its owning session."""
 
 SESSION_TABLES = tuple(SESSION_SELECTOR_COLUMNS)
-"""Current OpenCode tables whose rows are owned by a session."""
+"""Original combined-layout tables used by version-1 session-transfer archives."""
 
 CHILD_SESSION_TABLES = (
     "message",
@@ -52,7 +52,7 @@ CHILD_SESSION_TABLES = (
     "event_sequence",
     "event",
 )
-"""Current session-owned tables replaced when their session is imported."""
+"""Combined-layout children replaced on import; native pruning resolves its own layout."""
 
 _SELECTION_TABLE = "_opencode_db_selected_sessions"
 _COPY_BATCH_SIZE = 256
@@ -474,6 +474,8 @@ def _columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
 def _validate_session_schema(connection: sqlite3.Connection, *, archive: bool) -> None:
     """Validate known session tables and refuse unknown session-linked persisted state."""
     tables = _table_names(connection)
+    if "session_v2" in tables:
+        raise TransferError("native V2 session transfer is unsupported; schema-aware prune and inspection are available")
     required = set(SESSION_TABLES)
     if archive:
         if set(tables) != required | {ARCHIVE_METADATA_TABLE}:

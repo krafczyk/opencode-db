@@ -20,9 +20,10 @@ import struct
 import time
 
 from .artifacts import _fsync_directory, _read_canonical_json, _write_json, new_artifact_id
-from .prune import PruneError, PruneOperationalError, PruneRequest, ReviewedPrunePlan, _validate_prune_database_health, _vacuum, apply_prune_plan, parse_prune_timeout, plan_prune
+from .prune import PruneError, PruneOperationalError, PruneRequest, ReviewedPrunePlan, _layout, _validate_global_session_ids, _validate_prune_database_health, _vacuum, apply_prune_plan, parse_prune_timeout, plan_prune
 from .target import admit_scratch, ensure_private_directory, require_capacity, resolve_recorded_target, resolve_target, validate_work_directory
-from .transfer import CHILD_SESSION_TABLES, SESSION_SELECTOR_COLUMNS, SESSION_TABLES, _quote, _validate_session_schema
+from .transfer import CHILD_SESSION_TABLES, SESSION_SELECTOR_COLUMNS, _quote
+from .session_schema import nullable_owner, session_relation
 
 DEFAULT_STAGE_TIMEOUT = 86_400
 """Default finite budget for each staged phase, including twelve-hour pruning."""
@@ -298,7 +299,7 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
                 source.backup(destination, pages=256, progress=lambda *_: budget.check(), sleep=0.01)
         with _source(job.candidate, budget) as snapshot:
             schema, versions, globals_, digest = projection(snapshot, budget)
-            _validate_session_schema(snapshot, archive=False)
+            _layout(snapshot)
             _check_owners(snapshot, budget)
         with _state_connection(job.state) as state:
             state.execute("DELETE FROM versions")
@@ -352,9 +353,10 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
 def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str], None]) -> dict[str, object]:
     """Atomically catch up new/changed/deleted sessions in an already-pruned copy.
 
-    Caller holds job_lock. Compare IDs/time_updated only, explicitly accepting
-    unreflected edits. Copy complete owned row families and parent dependencies,
-    synchronize global metadata, and commit image/versions together. Returns
+    Caller holds job_lock. Compare logical IDs/authoritative time_updated only,
+    explicitly accepting unreflected edits. Copy both stored row families and
+    parent/fork/job-child dependencies, synchronize independent global metadata,
+    copy newly seen immutable shared blobs, and commit image/versions together. Returns
     counts and sealed metadata; failures roll back both databases. No source
     writes, retention reevaluation or second vacuum occurs.
     """
@@ -386,18 +388,28 @@ def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str
         dependency_count = 0
         with _image(job.candidate) as target:
             budget.bind(target)
-            retained = {row[0] for row in target.execute("SELECT id FROM session")}
-            if "parent_id" in _columns(source, "session"):
+            layout = _layout(source)
+            retained = set(_versions(target, budget))
+            has_jobs = "job" in dict(layout.owned) and "child_session_id" in _columns(source, "job")
+            if has_jobs or any("parent_id" in _columns(source, table) or "fork_session_id" in _columns(source, table) for table in layout.roots):
                 queue = list(changed)
                 while queue:
                     budget.check()
                     key = queue.pop()
-                    row = source.execute("SELECT parent_id FROM session WHERE id=?", (key,)).fetchone()
-                    parent = row[0] if row else None
-                    if parent in current and parent not in retained and parent not in changed:
-                        changed.add(parent)
-                        queue.append(parent)
-                        dependency_count += 1
+                    dependencies = []
+                    for table in layout.roots:
+                        columns = _columns(source, table)
+                        fields = [name for name in ("parent_id", "fork_session_id") if name in columns]
+                        if fields:
+                            row = source.execute(f"SELECT {','.join(map(_quote,fields))} FROM {_quote(table)} WHERE id=?", (key,)).fetchone()
+                            dependencies.extend(row or ())
+                    if has_jobs:
+                        dependencies.extend(row[0] for row in source.execute("SELECT child_session_id FROM job WHERE session_id=?", (key,)))
+                    for parent in dependencies:
+                        if parent in current and parent not in retained and parent not in changed:
+                            changed.add(parent)
+                            queue.append(parent)
+                            dependency_count += 1
             target.execute("PRAGMA foreign_keys=OFF")
             target.execute("ATTACH DATABASE ? AS tracking", (str(job.state),))
             try:
@@ -407,20 +419,27 @@ def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str
                 target.execute("CREATE TEMP TABLE current_ids(id TEXT PRIMARY KEY)")
                 target.executemany("INSERT INTO current_ids VALUES (?)", ((key,) for key in current))
                 progress(f"update: copying {len(changed)} new/changed/dependency sessions; removing {len(removed)} source sessions")
-                for table in CHILD_SESSION_TABLES:
+                for table, selector in layout.children:
                     budget.check()
-                    owner = _quote(SESSION_SELECTOR_COLUMNS[table])
+                    owner = _quote(selector)
                     target.execute(f"DELETE FROM main.{_quote(table)} WHERE {owner} IN (SELECT id FROM affected)")
-                target.execute("DELETE FROM main.session WHERE id IN (SELECT id FROM affected)")
-                _copy_selected(source, target, "session", "id", changed, budget)
-                for table in CHILD_SESSION_TABLES:
-                    _copy_selected(source, target, table, SESSION_SELECTOR_COLUMNS[table], changed, budget)
+                for table in layout.roots:
+                    target.execute(f"DELETE FROM main.{_quote(table)} WHERE id IN (SELECT id FROM affected)")
+                    _copy_selected(source, target, table, "id", changed, budget)
+                for table, selector in layout.children:
+                    _copy_selected(source, target, table, selector, changed, budget)
                 progress("update: synchronizing non-session metadata")
                 for table, columns, rows in globals_:
                     budget.check()
+                    if table in layout.shared:
+                        existing = {row[0] for row in target.execute(f"SELECT hash FROM {_quote(table)}")}
+                        _copy_selected(source, target, table, "hash", {row[0] for row in rows} - existing, budget)
+                        continue
                     if table == "event_sequence":
-                        owner = _quote(SESSION_SELECTOR_COLUMNS[table])
+                        owner = "aggregate_id"
                         target.execute(f"DELETE FROM main.{_quote(table)} WHERE {owner} IS NULL OR {owner} NOT IN (SELECT id FROM current_ids)")
+                    elif nullable_owner(table):
+                        target.execute(f"DELETE FROM main.{_quote(table)} WHERE session_id IS NULL")
                     else:
                         target.execute(f"DELETE FROM main.{_quote(table)}")
                     _insert_rows(target, table, columns, rows, budget)
@@ -513,12 +532,16 @@ def source_digest(path: Path, timeout_seconds: float) -> str:
 def projection(connection: sqlite3.Connection, budget: Budget) -> tuple[str, dict[str, int], list, str]:
     """Collect bounded metadata from one already-open read snapshot.
 
-    Returns schema digest, session stamps, global row batches and generation
-    digest. Non-session events use native sequence-row markers; immutable event
+    Returns schema digest, logical session stamps, global row batches and generation
+    digest. Shared blob batches contain hash keys only, not their payloads; update
+    copies missing immutable hashes directly from the same source snapshot.
+    Non-session events use native sequence-row markers; immutable event
     payloads are copied only when their aggregate changes. Raises
     PruneError on unsupported schema/data/limits; no source mutation occurs.
     """
     schema = _schema(connection)
+    layout = _layout(connection)
+    owned = dict(layout.owned)
     versions = _versions(connection, budget)
     globals_ = []
     count = 0
@@ -534,12 +557,12 @@ def projection(connection: sqlite3.Connection, budget: Budget) -> tuple[str, dic
                 raise PruneError("global event metadata exceeds supported bounds")
     global_ids = sorted(global_ids)
     for table in tables + (["sqlite_sequence"] if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone() else []):
-        if table in SESSION_TABLES and table != "event_sequence":
+        if table in owned and table != "event_sequence" and not nullable_owner(table):
             continue
-        columns = _columns(connection, table)
+        columns = ("hash",) if table in layout.shared else _columns(connection, table)
         selected = ",".join(map(_quote, columns))
         rows = []
-        cursors = (connection.execute(f"SELECT {selected} FROM {_quote(table)} WHERE aggregate_id=?", (value,)) for value in global_ids) if table == "event_sequence" else [connection.execute(f"SELECT {selected} FROM {_quote(table)}")]
+        cursors = (connection.execute(f"SELECT {selected} FROM {_quote(table)} WHERE aggregate_id=?", (value,)) for value in global_ids) if table == "event_sequence" else [connection.execute(f"SELECT {selected} FROM {_quote(table)}" + (" WHERE session_id IS NULL" if nullable_owner(table) else ""))]
         for cursor in cursors:
             for row in cursor:
                 budget.check()
@@ -676,14 +699,17 @@ def _schema(connection):
         raise PruneError("staged schema exceeds supported bounds")
     if any(row[0] == "trigger" or row[0] == "table" and isinstance(row[3], str) and re.match(r"CREATE\s+VIRTUAL\s+TABLE", row[3], re.I) for row in rows):
         raise PruneError("staged synchronization does not support triggers or virtual tables")
-    if "time_updated" not in _columns(connection, "session"):
-        raise PruneError("timestamp synchronization requires session.time_updated")
-    _validate_session_schema(connection, archive=False)
+    layout = _layout(connection)
+    if any("time_updated" not in _columns(connection, table) for table in layout.roots):
+        raise PruneError("timestamp synchronization requires session time_updated columns")
     digest = hashlib.sha256(json.dumps(rows, ensure_ascii=True, allow_nan=False).encode("ascii"))
     for pragma in ("user_version", "application_id"):
         digest.update(_cell(pragma) + _cell(connection.execute(f"PRAGMA {pragma}").fetchone()[0]))
     tables = {row[1] for row in rows if row[0] == "table"}
-    for table in sorted(tables & {"__drizzle_migrations", "_drizzle_migrations", "schema_migrations", "migrations"}):
+    migrations = {"__drizzle_migrations", "_drizzle_migrations", "schema_migrations", "migrations"}
+    if layout.name == "event-v2":
+        migrations.add("migration")
+    for table in sorted(tables & migrations):
         columns = _columns(connection, table)
         records = []
         size = 0
@@ -700,9 +726,10 @@ def _schema(connection):
 
 
 def _versions(connection, budget):
+    _validate_global_session_ids(connection)
     versions = {}
     size = 0
-    for key, stamp in connection.execute("SELECT id,time_updated FROM session"):
+    for key, stamp in connection.execute(f"SELECT id,time_updated FROM {session_relation(connection, ('id', 'time_updated'))}"):
         budget.check()
         if not isinstance(key, str) or not key or len(key.encode("utf-8")) > 16384 or type(stamp) is not int or key in versions:
             raise PruneError("staged session IDs/activity stamps are invalid")
@@ -746,12 +773,15 @@ def _global_markers(globals_):
 
 
 def _check_owners(connection, budget):
-    for table in CHILD_SESSION_TABLES:
+    layout = _layout(connection)
+    for table, selector in layout.children:
         if table in {"event", "event_sequence"}:
             continue
         budget.check()
-        owner = _quote(SESSION_SELECTOR_COLUMNS[table])
-        if connection.execute(f"SELECT 1 FROM {_quote(table)} AS child LEFT JOIN session AS parent ON parent.id=child.{owner} WHERE parent.id IS NULL LIMIT 1").fetchone():
+        owner = _quote(selector)
+        parent = "session" if layout.name == "combined" or table in {"message", "part", "todo", "session_share"} else "session_v2"
+        nullable = f" AND child.{owner} IS NOT NULL" if nullable_owner(table) else ""
+        if connection.execute(f"SELECT 1 FROM {_quote(table)} AS child LEFT JOIN {_quote(parent)} AS parent ON parent.id=child.{owner} WHERE parent.id IS NULL{nullable} LIMIT 1").fetchone():
             raise PruneError("staged source has orphaned session-owned rows")
 
 

@@ -12,7 +12,8 @@ from pathlib import Path
 import sqlite3
 from collections.abc import Iterator
 
-from .prune import CHILD_SESSION_TABLES, MAX_PRUNE_TIMEOUT_SECONDS, PruneError, PruneOperationalError, _BUSY_TIMEOUT_MS
+from .prune import MAX_PRUNE_TIMEOUT_SECONDS, PruneError, PruneOperationalError, _BUSY_TIMEOUT_MS
+from .session_schema import KNOWN_OWNED_TABLES
 from .target import TargetError, _display_path, storage_failure, storage_space
 
 _PHASES = {
@@ -42,12 +43,13 @@ _PHASES = {
     "confirmation_output": "planning / writing confirmation prompt",
 }
 _STEPS = {
+    "schema_metadata": "SQLite schema metadata check",
     "quick_check": "SQLite quick integrity check",
     "foreign_key_check": "SQLite foreign-key check",
     "vacuum_rebuild": "SQLite VACUUM rebuild",
     "vacuum_validation": "post-vacuum validation",
     "vacuum_geometry": "reading compacted database page geometry",
-    **{f"delete:{table}": f"deleting known table {table}" for table in CHILD_SESSION_TABLES},
+    **{f"delete:{table}": f"deleting known table {table}" for table in KNOWN_OWNED_TABLES},
 }
 _SQLITE_REASONS = {
     sqlite3.SQLITE_ERROR: ("SQLite rejected the operation", "Check the reported phase; the numeric SQLite code is retained for diagnosis."),

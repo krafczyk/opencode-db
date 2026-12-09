@@ -62,6 +62,57 @@ for placement details, including the space still required beside the database.
 - The tool never starts OpenCode. After a successful install, start OpenCode
   separately using its unchanged normal command and configuration.
 
+## Supported database layouts
+
+Pruning, staged pruning and logical-size estimates recognize storage layouts from
+SQLite metadata, not the filename, installed OpenCode version, or session contents:
+
+- The original combined layout uses `session`, legacy message/part/todo/share
+  tables, `session_message`, `session_input`, `session_context_epoch` and events.
+- Native V2 uses `session_v2`, `session_message`, `session_inbox`, instruction
+  entries/state/blobs and events. This covers the released 2.0.26 layout (including
+  `session_pending`) and 2.4.5 additions such as `session_part`, blob references,
+  jobs and the independent automation/blob catalog. Legacy tables can coexist;
+  a newly created native-only database does not need placeholder legacy tables.
+
+For pruning, required tables/columns and unknown session-linked tables are checked **before**
+the potentially lengthy SQLite integrity scan. Missing recognized tables/columns
+are named in the refusal. Known native migration markers also require their
+corresponding projected-part/blob tables. Unknown or partially supported layouts
+still refuse; the tool never creates missing tables or migrates an OpenCode store.
+
+With mixed storage, each session ID counts once. Its native `session_v2` metadata
+(including project and last activity) takes precedence over a same-ID legacy row.
+Legacy-only sessions remain eligible. Logical size includes every owned physical
+row in both families; deleting an ID removes its legacy rows too, avoiding a
+leftover source history that could later be reimported. Latest-per-project
+protection operates on this unified session catalog. Parent/fork dependencies,
+job-child references and cross-session foreign-key boundaries still refuse
+unsafe selections rather than cascading into retained history. Reviewed plans
+also refuse if SQLite schema definitions changed before application.
+
+Ownership is explicit, not inferred just from a `session_id` column:
+
+- Shared `instruction_blob` and `blob` payloads are preserved, including unused
+  blobs. There is no shared-blob garbage collection in this command.
+- `automation.session_id` and `blob_v2.session_id` are independent labels; those
+  records survive pruning. External blob files are never opened or deleted.
+- Session inbox/pending rows, projected messages/parts, instruction entries/state,
+  session-owned job/schedule records and session event aggregates are included
+  when those recognized tables exist. NULL-owner schedule rows and non-session
+  event aggregates remain global.
+
+The size target excludes shared blobs and independent metadata. It remains a
+**logical deletable-session budget**, not a promise that the physical file can
+reach that size even after vacuum.
+
+Inspection and cleanup summaries use the same native-first catalog. Native
+inspection reads inboxes and projected assistant parts through the existing
+transcript/privacy filters. Cleanup itself remains schema-neutral SQLite recovery.
+The older export/import archive and project-move contracts are **not extended to
+native V2** by this change: they refuse those layouts rather than transferring or
+moving legacy rows alone. No version conversion or cross-schema import is offered.
+
 ## Project and session inspection
 
 These human-only, read-only commands inspect an existing OpenCode database
@@ -96,7 +147,8 @@ transcript bodies. Use
 `--estimate-project-size` with `list-projects` or `show-project`. An estimate
 is a logical payload-byte count: the UTF-8/blob representation of every non-NULL
 value in the session row and every current known session-owned child row. It
-excludes SQLite record headers, pages, indexes, freelist, WAL, and schema bytes.
+excludes SQLite record headers, pages, indexes, freelist, WAL, schema bytes,
+shared blobs and independent labeled metadata.
 Project estimates sum their sessions. Estimate commands require the complete
 known session schema and refuse unknown session-linked tables or triggers rather
 than omitting state.
@@ -112,8 +164,10 @@ There is no `--json` inspection mode.
 
 ## Session transfer
 
-Session transfer is a project-scoped workflow for moving complete current
-OpenCode session state between projects known to separate databases. It uses the
+Session transfer is a project-scoped workflow for moving complete session state
+in the original combined schema between projects known to separate databases.
+Native `session_v2` databases are refused; their pruning/inspection support does
+not imply transfer-archive compatibility. It uses the
 same bounded optional database selection as every other database command and
 does not discover a database, project, or directory. Arrange database shutdown
 and concurrent-use safety before starting.
@@ -649,7 +703,7 @@ opencode-db prune update --db /absolute/path/opencode.db \
 
 Repeat update as needed. Each update reads session IDs/activity stamps, then
 copies complete row families for new sessions or sessions whose
-`session.time_updated` **differs** from the last synchronized value (including
+logical session's authoritative `time_updated` **differs** from the last synchronized value (including
 clock regression). It propagates source session deletions and synchronizes
 non-session metadata. Native sequence-row markers select changed non-session
 event histories without rereading every immutable event payload. It does not
@@ -671,10 +725,18 @@ claim that the updated candidate still fits the original budget or retains a
 project whose sessions were explicitly deleted from the source.
 
 **Accepted limitation: timestamp-only sync can miss message/tool/metadata edits
-or deletions within a session when its parent activity timestamp is unchanged.**
+or deletions within a session when its authoritative activity timestamp is unchanged.**
 This is intentionally not a byte-perfect merge or a new change-tracking system.
 Source IDs/stamps, schema/migration identity and global metadata bind the staged
 source generation; they do not prove equality of every source payload byte.
+
+The logical catalog and owned table set follow the recognized layout, including
+both native and retained legacy rows for a changed ID. Shared blob synchronization
+scans bounded hash-key metadata and copies only newly seen immutable hashes; it
+does not buffer all blob payloads in the metadata cursor or garbage-collect old
+candidate blobs. Mutation of a content-addressed payload without changing its
+hash is not detected. Independent automation/blob-catalog records synchronize as
+global metadata, including records labeled with a session that was pruned.
 
 For final cutover, **stop OpenCode and other source clients**, then run:
 
@@ -718,7 +780,7 @@ unlisted files refuse. Retain the work directory until installation/recovery and
 backup retirement are finished. These are separate staged job IDs, not cleanup
 snapshot/candidate IDs.
 
-Supported staged sources have the native transfer-known session tables and
+Supported staged sources have one of the recognized pruning layouts and
 normal non-session tables, without triggers/virtual tables. Schema or known
 migration-state changes require restarting preparation. Private cursor/policy
 checksums, candidate hashes, target/host binding and closed versioned state

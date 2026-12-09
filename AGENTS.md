@@ -63,7 +63,8 @@ The operator still arranges shutdown/concurrency safety for explicit cutover;
 the tool must not inspect processes or verify/coordinate service shutdown.
 
 The user accepts that timestamp-only catch-up can miss changes not reflected in
-`session.time_updated`. Persist and display that limitation honestly. Source
+the logical session's authoritative activity stamp (`session_v2.time_updated`
+when present, otherwise `session.time_updated`). Persist and display that limitation honestly. Source
 generation checks for this profile bind schema, session IDs/activity stamps and
 non-session metadata; do not claim byte-for-byte source equivalence. Preserve
 the entire original file set at cutover. Existing cleanup provenance and native
@@ -74,6 +75,17 @@ rollback-journal transaction policy may be selected explicitly for atomic
 attached-database commits; this exception does not authorize source journal
 changes. Job state, recovery intent and exact artifact paths must be private,
 versioned, target/host-bound and fail closed when changed or ambiguous.
+
+## Session Schema Ownership
+
+`src/opencode_db/session_schema.py` owns supported pruning layouts and the
+native-first logical session catalog. Read README's **Supported database layouts**
+before extending it. Same-ID legacy/native rows count once but both physical
+families participate in size/deletion. Never infer ownership merely from a
+`session_id` column: automations and external blob-catalog rows are independent;
+shared blobs are preserved. Native export/import and project moves are not
+supported by the pruning-layout resolver. Unknown session-linked state still
+refuses; do not bypass it by creating placeholder tables or weakening checks.
 
 ## Verification And Git
 

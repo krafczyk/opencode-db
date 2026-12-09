@@ -1,7 +1,7 @@
 """Prune complete known session state from one explicitly selected SQLite database.
 
-The public operation uses the current session-owned table map from
-``transfer``. It estimates logical payload bytes without rendering row content,
+The public operation resolves supported physical layouts through
+``session_schema``. It estimates logical payload bytes without rendering row content,
 refuses incomplete or unknown session-linked schemas, and changes only the
 selected existing database in one immediate transaction.
 """
@@ -18,17 +18,14 @@ import time
 
 from .transfer import (
     CHILD_SESSION_TABLES,
-    SESSION_SELECTOR_COLUMNS,
-    SESSION_TABLES,
     TransferError,
     TransferOperationalError,
     _columns,
-    _canonical_session_table_name,
     _existing_regular_path,
     _open_rw,
     _quote,
-    _validate_session_schema,
 )
+from .session_schema import SessionLayout, resolve_layout, schema_identity, session_relation
 
 _MAX_VALUE = (1 << 63) - 1
 _MAX_NUMERIC_DIGITS = len(str(_MAX_VALUE))
@@ -183,11 +180,14 @@ class PruneEvidence:
     comparison and is intentionally omitted from representations. ``now_ms`` is
     the sole clock captured for time-based ``keep_newest`` planning and is
     otherwise ``None``. The value neither authorizes nor performs a mutation.
+    ``schema_identity`` privately binds the inspected SQLite object definitions
+    so a changed storage layout cannot reuse an older reviewed selection.
     """
 
     now_ms: int | None
     selected_session_ids: tuple[str, ...] = field(repr=False)
     preview: PrunePreview
+    schema_identity: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -303,6 +303,9 @@ def session_logical_bytes(connection: sqlite3.Connection, session_id: str) -> in
     ``session_id`` is an exact session identifier. Returns the sum of byte lengths
     of every non-NULL column value in the session row and all known child rows;
     SQLite record headers, pages, indexes, freelist, and WAL bytes are excluded.
+    Matching legacy/native IDs are one logical session whose estimate includes
+    both stored families. Shared blobs and independently labeled records remain
+    global and are not included in a deletable-session budget.
     Raises :class:`PruneError` for malformed schema metadata. It reads only
     aggregate byte lengths and does not render persisted values.
     """
@@ -327,6 +330,9 @@ def session_logical_sizes(
     query per session. Raises :class:`PruneError` for malformed ownership data
     or :class:`PruneOperationalError` when the supplied deadline expires; it
     does not mutate or render persisted values.
+    Native metadata determines project scope for same-ID legacy mirrors, while
+    estimates include all of that ID's physical owned rows. Shared blobs and
+    independent labeled records are excluded.
     """
     filters: list[str] = []
     parameters: list[object] = []
@@ -337,10 +343,10 @@ def session_logical_sizes(
         filters.append("session.id = ?")
         parameters.append(session_id)
     where = "WHERE " + " AND ".join(filters) if filters else ""
-    session_columns = _table_columns(connection, "session")
-    session_expression = _payload_expression(session_columns, "session")
+    layout = _layout(connection)
+    catalog = session_relation(connection, ("id", "project_id"))
     session_rows = connection.execute(
-        f"SELECT session.id, {session_expression} FROM session AS session "
+        f"SELECT session.id, 0 FROM {catalog} AS session "
         f"{where} ORDER BY session.id",
         tuple(parameters),
     ).fetchall()
@@ -357,14 +363,13 @@ def session_logical_sizes(
     if len(session_ids) != len(set(session_ids)):
         raise PruneError("database session data is malformed")
     sizes = {row[0]: row[1] for row in session_rows}
-    for table in CHILD_SESSION_TABLES:
+    for table, selector in layout.owned:
         _check_prune_deadline(deadline)
         columns = _table_columns(connection, table)
         expression = _payload_expression(columns, "owned")
-        selector = SESSION_SELECTOR_COLUMNS[table]
         records = connection.execute(
             f"SELECT owned.{_quote(selector)}, COALESCE(SUM({expression}), 0) "
-            f"FROM {_quote(table)} AS owned JOIN session AS session "
+            f"FROM {_quote(table)} AS owned JOIN {catalog} AS session "
             f"ON session.id = owned.{_quote(selector)} {where} "
             f"GROUP BY owned.{_quote(selector)}",
             tuple(parameters),
@@ -388,6 +393,8 @@ def project_logical_bytes(connection: sqlite3.Connection, project_id: str) -> in
     ``project_id`` is exact. Returns the sum of :func:`session_logical_bytes` for
     matching session rows. It reads aggregate lengths and session identifiers but
     does not output row content or mutate the database.
+    Mixed-family IDs use native project ownership and include both stored families;
+    shared blobs and independent metadata remain outside this estimate.
     """
     return sum(session_logical_sizes(connection, project_id=project_id).values())
 
@@ -399,6 +406,8 @@ def project_logical_sizes(connection: sqlite3.Connection) -> dict[str, int]:
     Returns all exact project IDs mapped to the sum of their session estimates,
     including zero for projects without sessions. Raises :class:`PruneError` for
     malformed or ambiguous ownership and performs no mutation.
+    Native metadata determines each logical ID's project; same-ID legacy storage
+    contributes bytes to that project without counting the ID a second time.
     """
     project_rows = connection.execute("SELECT id FROM project ORDER BY id").fetchall()
     if any(
@@ -410,22 +419,16 @@ def project_logical_sizes(connection: sqlite3.Connection) -> dict[str, int]:
     if len(project_ids) != len(set(project_ids)):
         raise PruneError("database project data is malformed")
     sizes = dict.fromkeys(project_ids, 0)
-    for table in SESSION_TABLES:
+    catalog = session_relation(connection, ("id", "project_id"))
+    for table, selector in _layout(connection).owned:
         columns = _table_columns(connection, table)
         expression = _payload_expression(columns, "owned")
-        selector = SESSION_SELECTOR_COLUMNS[table]
-        if table == "session":
-            records = connection.execute(
-                f"SELECT owned.project_id, COALESCE(SUM({expression}), 0) "
-                "FROM session AS owned GROUP BY owned.project_id"
-            ).fetchall()
-        else:
-            records = connection.execute(
-                f"SELECT session.project_id, COALESCE(SUM({expression}), 0) "
-                f"FROM {_quote(table)} AS owned JOIN session AS session "
-                f"ON session.id = owned.{_quote(selector)} "
-                "GROUP BY session.project_id"
-            ).fetchall()
+        records = connection.execute(
+            f"SELECT session.project_id, COALESCE(SUM({expression}), 0) "
+            f"FROM {_quote(table)} AS owned JOIN {catalog} AS session "
+            f"ON session.id = owned.{_quote(selector)} "
+            "GROUP BY session.project_id"
+        ).fetchall()
         for project_id, logical_bytes in records:
             if (
                 project_id not in sizes
@@ -441,18 +444,26 @@ def validate_session_schema(connection: sqlite3.Connection) -> None:
     """Require the complete known session schema needed for safe estimates/deletes.
 
     Parameters: ``connection`` is an open selected SQLite database. Returns
-    ``None`` after requiring all current transfer-owned tables, rejecting unknown
-    session-linked tables or triggers, and requiring session timestamps. Raises
+    ``None`` after recognizing a supported combined/native V2 layout, rejecting
+    unknown session-linked tables or triggers, and requiring session timestamps. Raises
     :class:`PruneError` for unsupported schema; it does not mutate the database.
     """
     try:
-        _validate_session_schema(connection, archive=False)
-        columns = _columns(connection, "session")
+        layout = resolve_layout(connection)
+        columns = _columns(connection, layout.roots[0])
     except TransferError as error:
         raise PruneError(str(error)) from error
     if not {"id", "project_id", "time_updated"} <= set(columns):
         raise PruneError("database session schema is incomplete")
     _require_project_table(connection)
+
+
+def _layout(connection: sqlite3.Connection) -> SessionLayout:
+    """Resolve metadata using the pruning error vocabulary, without mutation."""
+    try:
+        return resolve_layout(connection)
+    except TransferError as error:
+        raise PruneError(str(error)) from error
 
 
 def prune_sessions(
@@ -635,20 +646,25 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
             _check_prune_deadline(deadline)
             _refuse_cross_boundary_session_foreign_keys(connection)
             _check_prune_deadline(deadline)
-            for table in CHILD_SESSION_TABLES:
+            layout = _layout(connection)
+            for table, selector in layout.children:
                 phase = "deleting_children"
                 _check_prune_deadline(deadline)
-                selector = SESSION_SELECTOR_COLUMNS[table]
                 connection.execute(
                     f"DELETE FROM {_quote(table)} WHERE {_quote(selector)} "
                     f"IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
                 )
             _check_prune_deadline(deadline)
             phase = "deleting_sessions"
-            deleted_sessions = connection.execute(
-                f"DELETE FROM session WHERE id IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
-            ).rowcount
-            if deleted_sessions != len(deleted_ids):
+            deleted_rows = 0
+            for table in layout.roots:
+                deleted_rows += connection.execute(
+                    f"DELETE FROM {_quote(table)} WHERE id IN (SELECT id FROM temp.{_quote(_SELECTION_TABLE)})"
+                ).rowcount
+            if deleted_rows < len(deleted_ids) or connection.execute(
+                f"SELECT 1 FROM {session_relation(connection, ('id',))} WHERE id IN "
+                f"(SELECT id FROM temp.{_quote(_SELECTION_TABLE)}) LIMIT 1"
+            ).fetchone() is not None:
                 raise PruneError("session deletion did not match selected sessions")
             _check_prune_deadline(deadline)
             phase = "post_delete_validation"
@@ -878,7 +894,7 @@ def _evaluate_prune(
     _validate_for_prune(connection)
     _check_prune_deadline(deadline)
     if selector.name == "vacuum_only":
-        return PruneEvidence(None, (), PrunePreview(0, 0, None, None, None))
+        return PruneEvidence(None, (), PrunePreview(0, 0, None, None, None), schema_identity(connection))
     _validate_global_session_ids(connection)
     if request.project_id is not None:
         _require_project(connection, request.project_id)
@@ -940,6 +956,7 @@ def _evaluate_prune(
             database_after,
             target_size_reached,
         ),
+        schema_identity(connection),
     )
 
 
@@ -966,6 +983,7 @@ def _same_reviewed_evidence(expected: PruneEvidence, current: PruneEvidence) -> 
     return (
         expected.selected_session_ids == current.selected_session_ids
         and expected.preview == current.preview
+        and expected.schema_identity == current.schema_identity
     )
 
 
@@ -1075,8 +1093,11 @@ def _open_prune_read_connection(path: Path) -> sqlite3.Connection:
 
 
 def _validate_for_prune(connection: sqlite3.Connection) -> None:
+    try:
+        validate_session_schema(connection)
+    except sqlite3.Error as error:
+        raise PruneOperationalError("database session schema inspection failed", step="schema_metadata") from error
     _validate_prune_database_health(connection)
-    validate_session_schema(connection)
 
 
 def _validate_prune_database_health(connection: sqlite3.Connection) -> None:
@@ -1121,7 +1142,7 @@ def _candidate_sessions(
     parameters: tuple[object, ...] = (project_id,) if project_id is not None else ()
     columns = "id, time_updated, project_id" if keep_latest_per_project else "id, time_updated"
     rows = connection.execute(
-        f"SELECT {columns} FROM session {where} "
+        f"SELECT {columns} FROM {session_relation(connection, ('id', 'time_updated', 'project_id'))} {where} "
         f"ORDER BY time_updated DESC, id ASC LIMIT {_MAX_PRUNE_CANDIDATES + 1}",
         parameters,
     )
@@ -1163,11 +1184,12 @@ def _validate_global_session_ids(connection: sqlite3.Connection) -> None:
     globally unscoped ``session.id``. This check therefore rejects a schema/data
     combination where one selected ID could delete a row from another project.
     """
-    duplicate = connection.execute(
-        "SELECT 1 FROM session GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
-    ).fetchone()
-    if duplicate is not None:
-        raise PruneError("session IDs are not globally unique")
+    for table in _layout(connection).roots:
+        duplicate = connection.execute(
+            f"SELECT 1 FROM {_quote(table)} GROUP BY id HAVING COUNT(*) > 1 LIMIT 1"
+        ).fetchone()
+        if duplicate is not None:
+            raise PruneError("session IDs are not globally unique")
 
 
 def _select_deleted_ids(
@@ -1250,17 +1272,28 @@ def _prepare_selection(
 
 
 def _refuse_retained_session_children(connection: sqlite3.Connection) -> None:
-    columns = _columns(connection, "session")
-    if "parent_id" not in columns:
-        return
-    retained_child = connection.execute(
-        f"SELECT 1 FROM session AS child JOIN temp.{_quote(_SELECTION_TABLE)} AS parent "
-        "ON parent.id = child.parent_id LEFT JOIN temp."
-        f"{_quote(_SELECTION_TABLE)} AS child_selected ON child_selected.id = child.id "
-        "WHERE child_selected.id IS NULL LIMIT 1"
-    ).fetchone()
-    if retained_child is not None:
-        raise PruneError("retained session depends on a selected session")
+    for table in _layout(connection).roots:
+        columns = _columns(connection, table)
+        for dependency in ("parent_id", "fork_session_id"):
+            if dependency not in columns:
+                continue
+            retained_child = connection.execute(
+                f"SELECT 1 FROM {_quote(table)} AS child JOIN temp.{_quote(_SELECTION_TABLE)} AS parent "
+                f"ON parent.id = child.{_quote(dependency)} LEFT JOIN temp."
+                f"{_quote(_SELECTION_TABLE)} AS child_selected ON child_selected.id = child.id "
+                "WHERE child_selected.id IS NULL LIMIT 1"
+            ).fetchone()
+            if retained_child is not None:
+                raise PruneError("retained session depends on a selected session")
+    if "job" in dict(_layout(connection).owned) and "child_session_id" in _columns(connection, "job"):
+        boundary = connection.execute(
+            f"SELECT 1 FROM job LEFT JOIN temp.{_quote(_SELECTION_TABLE)} AS owner ON owner.id=job.session_id "
+            f"LEFT JOIN temp.{_quote(_SELECTION_TABLE)} AS child ON child.id=job.child_session_id "
+            f"JOIN {session_relation(connection, ('id',))} AS child_session ON child_session.id=job.child_session_id "
+            "WHERE (owner.id IS NULL) != (child.id IS NULL) LIMIT 1"
+        ).fetchone()
+        if boundary is not None:
+            raise PruneError("known session reference crosses prune selection")
 
 
 def _refuse_cross_boundary_session_foreign_keys(connection: sqlite3.Connection) -> None:
@@ -1271,7 +1304,8 @@ def _refuse_cross_boundary_session_foreign_keys(connection: sqlite3.Connection) 
     can otherwise be removed by a cascade from a selected parent, while a
     selected child can retain a dependency outside the selected ownership set.
     """
-    for child_table in SESSION_TABLES:
+    selectors = dict(_layout(connection).owned)
+    for child_table in selectors:
         grouped: dict[tuple[int, str], list[tuple[str, str]]] = {}
         foreign_keys = connection.execute(
             f"PRAGMA foreign_key_list({_quote(child_table)})"
@@ -1287,8 +1321,8 @@ def _refuse_cross_boundary_session_foreign_keys(connection: sqlite3.Connection) 
                 or not child_column
             ):
                 raise PruneError("database session schema is invalid")
-            parent_table = _canonical_session_table_name(parent_name)
-            if parent_table is None:
+            parent_table = parent_name.lower() if isinstance(parent_name, str) else None
+            if parent_table not in selectors:
                 continue
             if not isinstance(parent_column, str) or not parent_column:
                 raise PruneError("database session schema is invalid")
@@ -1296,8 +1330,8 @@ def _refuse_cross_boundary_session_foreign_keys(connection: sqlite3.Connection) 
                 (child_column, parent_column)
             )
         for (_key_id, parent_table), columns in grouped.items():
-            child_selector = SESSION_SELECTOR_COLUMNS[child_table]
-            parent_selector = SESSION_SELECTOR_COLUMNS[parent_table]
+            child_selector = selectors[child_table]
+            parent_selector = selectors[parent_table]
             populated = " AND ".join(
                 f"child.{_quote(child_column)} IS NOT NULL"
                 for child_column, _parent_column in columns

@@ -126,7 +126,7 @@ class PruneDiagnosticsTests(unittest.TestCase):
             self.assertIn('database: "' + str(database) + '"', error)
             self.assertNotIn(str(link), error)
 
-    def test_planning_failure_identifies_read_only_phase_and_sqlite_health_step(self):
+    def test_planning_failure_identifies_read_only_phase_and_sqlite_schema_step(self):
         """An unreadable SQLite file reports where read-only planning failed."""
         with tempfile.TemporaryDirectory(dir=_ROOT) as directory:
             database = Path(directory) / "not-a-database.db"
@@ -134,7 +134,7 @@ class PruneDiagnosticsTests(unittest.TestCase):
             code, _, error = self._run(["prune", "--db", str(database), "--vacuum-only", "--yes"])
             self.assertEqual(code, 5, error)
             self.assertIn("phase: planning / validation and selection", error)
-            self.assertIn("step: SQLite quick integrity check", error)
+            self.assertIn("step: SQLite schema metadata check", error)
             self.assertIn("SQLITE_NOTADB (26)", error)
             self.assertEqual(database.read_bytes(), b"not SQLite")
 
