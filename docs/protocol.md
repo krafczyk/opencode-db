@@ -68,9 +68,10 @@ Pruning layouts are metadata-resolved: the historical combined `session` layout,
 or native `session_v2`/inbox/instruction storage, with optional known released
 projection/blob/job tables and legacy coexistence. Native metadata wins for
 same-ID legacy mirrors; legacy-only IDs remain visible. Counts/ranking deduplicate
-IDs, while estimates and deletions cover both physical families. Shared blobs,
-automations and the external blob catalog are retained and excluded from the
-deletable-session budget. In particular, a `session_id` label is not by itself
+IDs, while estimates and deletions cover both physical families. Shared database
+blobs are reference-counted and included once in native pruning's logical size
+budget, but not attributed to individual session/project inspection estimates.
+Automations and the external blob catalog are independent and retained. In particular, a `session_id` label is not by itself
 proof of ownership. The older transfer archive and project-move protocols remain
 closed to their existing schemas; native layouts do not silently fall back to
 legacy-only transfer/move. Cleanup recovery remains schema-neutral.
@@ -92,21 +93,63 @@ inclusive window from the oldest timestamp through that timestamp plus its
 duration. `--keep-newest N` deletes every candidate after the newest N; its TIME
 form deletes candidates older than now minus the duration. `SIZE` is strictly
 `N[B|KiB|MiB|GiB|TiB]`, positive and bounded to signed-64-bit bytes. It retains
-the newest contiguous prefix whose complete known session logical estimates fit;
+the newest contiguous prefix whose complete session-row and shared-blob logical estimates fit;
 when the newest session alone is over target it and all older candidates are
 deleted.
 
+Regular pruning schedules zero-reference `instruction_blob`/`blob` rows, including
+existing orphans. References include retained projections, inbox/pending input,
+initial/current instruction snapshots, durable events, known job/schedule state,
+independent automation/catalog metadata, blob_ref rows and media edges from
+instruction values. Shared payloads count once. Project scope applies to the
+logical budget, not global reference safety. Private reviewed evidence binds the
+exact hash selection, sizes and reference graph; writer-side revalidation and
+session/blob SQL deletion share one transaction. A blob-only deletion still needs
+authorization. Vacuum-only never collects blobs. Ordinary output renders per-table
+aggregate counts/bytes, not hashes or contents. Malformed JSON and bounded graph
+overflow refuse before mutation. External references do not retain session rows.
+
+The separate human-only disk grammar is:
+
+```text
+opencode-db prune disk-blobs --db ABSOLUTE_DB --blob-dir ABSOLUTE_BLOB_DIR [--list-references] [--delete [--yes]] [--timeout-seconds SECONDS] [--work-dir ABSOLUTE_PATH]
+```
+
+This command requires an operator-stopped runtime and its exclusive blob root,
+with both paths explicit. Default is preview-only. Every valid `blob_v2` row
+accounts for its hash irrespective of session label; aliases count once for file
+retention. Missing catalogs are not empty catalogs. Missing referenced files are
+diagnostic. --list-references prints accounted-for paths, never file contents.
+Only direct regular lowercase-SHA-256-named files absent from the catalog can be
+deleted, after content verification, explicit --delete confirmation (or --yes)
+and full preview revalidation. Source/catalog/file changes refuse; directory
+symlinks, nested files, temporary uploads and unknown entries are not traversed or
+removed. The database remains read-only (WAL reader coordination is permitted).
+Deletion is irreversible and nontransactional; failures report confirmed counts,
+and retry requires a fresh inventory. Shared roots and backup databases are not
+discovered or protected as additional authorities by this single-database command.
+
+New staged jobs use version-2 manifests with an explicit gc_blobs policy and
+private selected_blobs cursor table. Exact session/hash selections distinguish
+interrupted precommit work from completed deletion, including blob-only commits.
+Catch-up copies reachable missing immutable hashes, collects released candidate
+payloads and commits them atomically with changed session rows and sync state.
+Version-1 jobs preserve their original no-GC policy and cursor format. Vacuum-only
+jobs never collect blobs. External catalogs synchronize independently; neither
+staged preparation nor update touches disk blob files.
+
 Opt-in `--keep-latest-per-project` requires `--target-size`. It protects the first
 session per project in the canonical activity ranking, then selects unprotected
-sessions from that ranking's oldest tail until the retained scoped session logical
+sessions from that ranking's oldest tail until the retained scoped session/blob logical
 bytes fit the target or no eligible sessions remain. Empty projects require no
 session; project scope leaves other projects alone. Protection never overrides
 existing parent/foreign-key refusal boundaries. The default prefix algorithm is
-unchanged when the flag is absent. With the flag, preview and outcome add
+used without a per-project floor when the flag is absent. With the flag or native
+database-blob accounting, preview and outcome add
 `target_size_reached: yes|no`, even without size reporting; `no` includes
-`size_target_unreachable: protected latest sessions exceed the logical target`.
+`size_target_unreachable: protected latest sessions or retained shared state exceed the logical target`.
 An unreachable floor is a successful bounded best-effort prune, not a mutation
-error. This is a logical session-data budget, not a guaranteed physical file size;
+error. This is a logical session/blob budget, not a guaranteed physical file size;
 vacuum remains a separate post-commit operation.
 
 The command first opens only its existing selected database through SQLite
@@ -142,18 +185,19 @@ planning for one health scan and application for two scans plus deletion.
 Without `--yes`, both stdin and stdout must be terminals after preview. Only
 exact lowercase `y` authorizes a remaining mutation; other input, EOF,
 interruption, or detached streams refuse without opening SQLite writable.
-`--yes` bypasses only this prompt. A zero-selection request without `--vacuum`
+`--yes` bypasses only this prompt. A request selecting no sessions or database blobs without `--vacuum`
 prints the preview and compatible zero result without terminal probing or a
 writable SQLite connection. A zero-selection request with `--vacuum` still
 requires authorization and writer-side revalidation before compaction. The
-interactive prompt names the remaining operation: `Prune matching sessions? [y/N] `,
+interactive prompt names the remaining operation, including zero-reference database
+blobs when scheduled: `Prune matching sessions? [y/N] `,
 `Prune matching sessions and vacuum database? [y/N] `, or `Vacuum database? [y/N] `.
 
 The optional exact project scope is verified before selection. After
 authorization, the command opens its selected database using SQLite `mode=rw`,
 sets a bounded busy timeout and foreign keys, runs SQLite `quick_check` and
 foreign-key validation, revalidates the preview, then
-performs known-child and session deletion in one immediate transaction. Any
+performs known-child, session and scheduled database-blob deletion in one immediate transaction. Any
 changed schema definition, selection or displayed statistic refuses without mutation and instructs
 the operator to rerun. It validates again before commit and rolls back
 uncommitted work on failure. Incomplete known schemas, unknown session-linked

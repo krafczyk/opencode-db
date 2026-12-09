@@ -64,7 +64,7 @@ def create_native_database(path: Path, *, parts: bool = False) -> None:
                 CREATE TABLE job(notification_id TEXT PRIMARY KEY, session_id TEXT, child_session_id TEXT, output TEXT);
                 CREATE TABLE automation(id TEXT PRIMARY KEY, session_id TEXT, action TEXT);
                 CREATE TABLE blob_v2(id TEXT PRIMARY KEY, session_id TEXT, hash TEXT);
-                INSERT INTO automation VALUES ('global',NULL,'global automation');
+                INSERT INTO automation VALUES ('global',NULL,'{"type":"fixture"}');
                 INSERT INTO blob_v2 VALUES ('global',NULL,'global blob metadata');
             """)
         else:
@@ -95,7 +95,7 @@ def insert_native_session(path: Path, identifier: str, project: str, updated: in
             db.execute("INSERT INTO session_part VALUES (?,?,?,?,?)", (f"assistant-{identifier}",identifier,0,"text",text))
             db.execute("INSERT INTO blob_ref VALUES (?,?,?)", (identifier,f"msg-{identifier}","attachment"))
             db.execute("INSERT INTO job VALUES (?,?,NULL,?)", (identifier,identifier,"fixture result"))
-            db.execute("INSERT INTO automation VALUES (?,?,?)", (identifier,identifier,"fixture automation"))
+            db.execute("INSERT INTO automation VALUES (?,?,?)", (identifier,identifier,'{"type":"fixture"}'))
             db.execute("INSERT INTO blob_v2 VALUES (?,?,?)", (identifier,identifier,"attachment"))
         else:
             db.execute("INSERT INTO session_pending VALUES (?,?,?,?,?)", (f"pending-{identifier}",identifier,"user",text,3))

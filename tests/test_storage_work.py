@@ -239,7 +239,7 @@ class StorageWorkTests(unittest.TestCase):
         reviewed = SimpleNamespace(
             request=SimpleNamespace(vacuum_only=False, estimate_size=False),
             preview=SimpleNamespace(sessions_to_prune=1, sessions_to_keep=0,
-                                    oldest_surviving_session_updated=None, target_size_reached=None),
+                                    oldest_surviving_session_updated=None, target_size_reached=None, blobs=()),
         )
         with patch.object(cli, "plan_prune", return_value=reviewed), patch.object(
             cli, "apply_prune_plan", side_effect=failure

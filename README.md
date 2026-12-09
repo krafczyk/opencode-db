@@ -93,18 +93,36 @@ also refuse if SQLite schema definitions changed before application.
 
 Ownership is explicit, not inferred just from a `session_id` column:
 
-- Shared `instruction_blob` and `blob` payloads are preserved, including unused
-  blobs. There is no shared-blob garbage collection in this command.
+- Shared `instruction_blob` and `blob` payloads are reference-counted separately
+  from session rows. Pruning collects zero-reference database payloads, including
+  existing orphans, but preserves every blob still needed by retained state or history.
 - `automation.session_id` and `blob_v2.session_id` are independent labels; those
-  records survive pruning. External blob files are never opened or deleted.
+  records survive regular pruning. External references never protect a session or
+  message from deletion. External files are never opened or deleted by regular
+  pruning; use the separate offline `prune disk-blobs` sweep described below.
 - Session inbox/pending rows, projected messages/parts, instruction entries/state,
   session-owned job/schedule records and session event aggregates are included
   when those recognized tables exist. NULL-owner schedule rows and non-session
   event aggregates remain global.
 
-The size target excludes shared blobs and independent metadata. It remains a
-**logical deletable-session budget**, not a promise that the physical file can
-reach that size even after vacuum.
+The native size target includes retained session rows and shared database blobs,
+counting each blob once. A project-scoped target includes blobs reachable from
+that project's sessions; actual GC always checks references across the whole
+database. Independent metadata and external file bytes remain outside the target.
+It remains a **logical session/blob budget**, not a promise that the physical
+file can reach that size even after vacuum. Inspection's per-session/project
+estimates continue to exclude shared payloads rather than double-counting them.
+
+Database-blob accounting includes message/part projections, inbox/pending input,
+instruction entries and initial/current baselines, durable event history, known
+job/schedule state and independent automation/catalog metadata. A referenced
+instruction value also keeps any media it references. Old instruction values
+needed only by retained event history are not collected. Exact known hash/media
+references are counted conservatively; text that equals a hash may retain an
+otherwise unused blob. Malformed JSON or bounded-accounting overflow refuses
+before mutation. Accounting is bounded to one million blob hashes, two million
+reference edges and 128 MiB of private reference metadata; each JSON value must
+fit 64 MiB. No blob contents or private hashes appear in ordinary prune output.
 
 Inspection and cleanup summaries use the same native-first catalog. Native
 inspection reads inboxes and projected assistant parts through the existing
@@ -580,9 +598,10 @@ count ordering is `time_updated` descending with ID ascending tie-breaks, and
 `--oldest TIME` deletes the inclusive window from the oldest matching timestamp
 through that timestamp plus the duration. `--keep-newest TIME` deletes sessions
 older than now minus the duration. `SIZE` uses the explicit grammar
-`N[B|KiB|MiB|GiB|TiB]`; it retains a newest prefix whose complete session logical
-estimates fit the target. If the newest session itself exceeds the target, it and
-all older candidates are pruned.
+`N[B|KiB|MiB|GiB|TiB]`; it deletes oldest sessions until retained logical session
+rows plus shared database blobs fit the target. Orphan blobs are scheduled first;
+shared blobs count once, not once per referring session. If the newest session
+itself exceeds the target, it and all older candidates are pruned unless protected.
 
 To keep at least one session in every project while trimming to a size budget:
 
@@ -595,19 +614,28 @@ the session with the greatest **`time_updated`** in each project (ID ascending
 breaks ties), including a project's sole session even if that session is old.
 Projects with no sessions need no placeholder. With `--project-id`, only that
 project is considered and other projects remain untouched. The budget is the
-sum of complete logical session-data estimates in the selected scope, not the
-physical `.db` file size or unrelated database metadata.
+sum of complete logical session-row estimates plus reachable shared database blobs
+in the selected scope, not the physical `.db` file size or unrelated metadata.
 
 The tool then deletes unprotected sessions globally oldest-first, using the tail
-of the same canonical ranking, until the remaining session data fits the target.
-If protected sessions alone exceed it, all eligible sessions are selected and the
+of the same canonical ranking, until the remaining session/blob data fits the target.
+If protected sessions or retained shared state exceed it, all eligible sessions are selected and the
 protected floor remains. Preview and result print `target_size_reached: no` and
 an explicit unreachable-target message; the operation still exits successfully
 when the authorized deletion/optional vacuum succeeds. Otherwise the status is
 `yes`. These fields appear even without `--estimate-size`. Existing parent and
 foreign-key dependency refusals still apply: the flag does not authorize cascading
 deletion of protected sessions or silently expand the retained set to ancestors.
-Omitting the flag preserves the original size-selection behavior above.
+Omitting the flag removes the per-project retention floor.
+
+Every regular prune reports per-storage hash/reference counts, scheduled hashes,
+reclaimable logical bytes and remaining hashes for database blob tables, even
+without `--estimate-size`. Existing globally unreferenced database blobs are
+collected even if no sessions match; that still requires deletion confirmation.
+`blob_v2` reports external catalog accounting with zero files deleted by this step.
+SQLite session and blob deletion share one revalidated writer transaction and roll
+back together. Project scope never releases another project's references, although
+already-unreferenced database blobs can be collected globally.
 
 `--estimate-size` reports projected logical bytes before authorization and
 committed logical bytes after pruning without rendering row data. Ordinary
@@ -622,8 +650,67 @@ that explicitly warns not to repeat the destructive prune request and directs th
 operator to retry compaction with `prune --vacuum-only`. Vacuum-only mode accepts
 no selector, project scope, estimate, or `--vacuum`; it validates and confirms the
 selected database, changes no session rows, and uses its own `--timeout-seconds`
-window. SQLite vacuum can still fail for reasons such as insufficient temporary
+window, and never collects orphan blobs. SQLite vacuum can still fail for reasons such as insufficient temporary
 storage even when its timeout is long enough.
+
+### Offline external blob sweep
+
+Use **two separate steps**: regular `prune` removes selected session/message rows
+and unused database-stored blobs; then `prune disk-blobs` compares the remaining
+external `blob_v2` catalog against an explicitly selected on-disk blob directory.
+The sweep never removes database rows or external-catalog records.
+
+Stop all OpenCode/database/blob writers yourself. The selected directory must
+belong **exclusively to this offline runtime database**. Do not sweep a shared
+directory using only one of its databases, or use a pruned migration/test copy
+against a live runtime's blob directory. The tool does not inspect processes or
+verify/coordinate shutdown or directory ownership.
+
+```bash
+# Read-only preview; also list every external-catalog-accounted file.
+opencode-db prune disk-blobs \
+  --db /absolute/runtime/opencode.db \
+  --blob-dir /absolute/runtime/blobs --list-references
+
+# Recompute the preview, confirm, revalidate, and remove only reviewed orphans.
+opencode-db prune disk-blobs \
+  --db /absolute/runtime/opencode.db \
+  --blob-dir /absolute/runtime/blobs --delete
+```
+
+Both paths are required and absolute; the sweep never discovers a blob root or
+uses the database's parent directory as a default. On standard Linux OpenCode,
+file-backed blobs usually live at `$XDG_DATA_HOME/opencode/blobs` or
+`~/.local/share/opencode/blobs`; managed/custom runtimes can use a different root.
+Verify the runtime's actual directory before selecting it. `--yes` is allowed
+only with `--delete` and bypasses confirmation, not safety validation.
+
+All external-catalog rows count, including NULL/orphaned session labels and aliases
+sharing the same hash. Those labels do **not** keep session/message rows alive.
+A file still present in the catalog is not an orphan and will survive the sweep,
+even if its creating session was pruned. `--list-references` lists distinct
+catalog-accounted file paths; absent referenced files are reported separately,
+never recreated. With no `--delete`, the command always previews without deleting.
+
+Only direct regular files named by their lowercase SHA-256 are eligible. Orphan
+content must match its filename before any deletion. Symlinks, directories,
+unrecognized filenames and partial-upload `.part` files are preserved and counted
+as ignored; no recursion or file-content output occurs. Missing/unsupported
+`blob_v2`, malformed hashes, schema failures and content mismatches refuse rather
+than treating the catalog as empty. An explicitly present, valid empty catalog
+can authorize removal of all recognized files. Up to one million catalog rows
+and directory entries and 128 MiB of catalog metadata are supported.
+
+The catalog/source file set, directory and selected files are revalidated before
+unlinking. The source is opened read-only; SQLite may maintain WAL read-coordination
+sidecars, but no database rows, journal policy or committed WAL frames change.
+`--timeout-seconds` bounds planning and application independently (default 300;
+maximum 86400). Content verification can be expensive for large orphan sets.
+Deletion is irreversible and not filesystem-transactional: failure/interruption
+reports confirmed deleted counts. Preserve backups you need, then rerun the
+preview to inventory what remains before retrying. Disk deletion can also make
+old database backups unable to resolve those external files; this command does
+not discover backups or treat them as additional reference authorities.
 
 ### Prune failure diagnostics
 
@@ -689,7 +776,7 @@ and elapsed time with `--progress` (also automatic on a human terminal). Each
 staged phase defaults to a 24-hour finite budget; `--timeout-seconds` can shorten
 it. A copied snapshot and completed prune/vacuum stages are retained on failure.
 An interrupted individual snapshot, planning scan or vacuum may need repeating;
-an already committed deletion is recognized using the exact saved ID selection,
+an already committed deletion is recognized using the exact saved session/blob selection,
 so resumption does not prune another oldest-N batch.
 
 After `state: ready`, catch up new sessions and changed existing sessions while
@@ -718,6 +805,11 @@ owned rows rather than duplicating messages, parts, events or todos.
 The latest-per-project option is saved in the staged policy and survives resumed
 preparation; use it on the initial `prune --target-size ... --staged` command.
 Older staged jobs without the option remain resumable with their original policy.
+New jobs use version-2 manifests and freeze exact database-blob selections for
+interrupted preparation, including blob-only deletion with no selected sessions.
+Version-1 jobs retain their original no-blob-GC behavior rather than silently
+changing a previously authorized operation. New preparation/update results include
+`database_blobs_deleted` when blob accounting applies; vacuum-only never runs GC.
 Initial preparation/status retains its `target_size_reached` result. Catch-up does
 not reapply the size target or floor: it restores new/changed sessions and removes
 source-deleted sessions as usual, replaces the preparation result, and makes no
@@ -732,9 +824,13 @@ source generation; they do not prove equality of every source payload byte.
 
 The logical catalog and owned table set follow the recognized layout, including
 both native and retained legacy rows for a changed ID. Shared blob synchronization
-scans bounded hash-key metadata and copies only newly seen immutable hashes; it
-does not buffer all blob payloads in the metadata cursor or garbage-collect old
-candidate blobs. Mutation of a content-addressed payload without changing its
+scans bounded hash-key metadata and copies only missing immutable hashes reachable
+from retained candidate state/history. It also collects candidate blobs whose
+last reference disappeared during catch-up, in the same attached-database commit
+as session rows and the sync cursor. Unchanged pruned sessions do not keep their
+source-only blobs alive in the candidate. Payloads are not buffered in the sync
+cursor. Version-1 jobs preserve the original copy-all/no-GC behavior. Mutation of
+a content-addressed payload without changing its
 hash is not detected. Independent automation/blob-catalog records synchronize as
 global metadata, including records labeled with a session that was pruned.
 

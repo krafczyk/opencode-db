@@ -1172,7 +1172,7 @@ class SessionPruneTests(unittest.TestCase):
             ])
             self.assertEqual(code, 0, stderr)
             self.assertEqual(stdout.count("target_size_reached: no"), 2)
-            self.assertIn("protected latest sessions exceed the logical target", stdout)
+            self.assertIn("protected latest sessions or retained shared state exceed the logical target", stdout)
             self.assertIn("physical_database_bytes_after_vacuum:", stdout)
             self.assertEqual(self._session_ids(database), ["a-3", "b-1"])
             self.assertLess(database.stat().st_size, before)

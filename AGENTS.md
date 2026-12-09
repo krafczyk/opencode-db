@@ -83,7 +83,15 @@ native-first logical session catalog. Read README's **Supported database layouts
 before extending it. Same-ID legacy/native rows count once but both physical
 families participate in size/deletion. Never infer ownership merely from a
 `session_id` column: automations and external blob-catalog rows are independent;
-shared blobs are preserved. Native export/import and project moves are not
+database-stored shared blobs require reference accounting across retained
+projections, instruction state and durable history before deletion. File-backed
+blob catalogs and external files are separate assets: selecting a copied database
+does not authorize deleting its original external files. `prune disk-blobs`
+requires an explicitly selected exclusive directory and its offline runtime
+database; account for every external-catalog row regardless of session labels.
+Never use a missing catalog as an empty reference authority. Do not traverse
+subdirectories or remove symlinks, temporary uploads or unknown disk entries.
+Native export/import and project moves are not
 supported by the pruning-layout resolver. Unknown session-linked state still
 refuses; do not bypass it by creating placeholder tables or weakening checks.
 

@@ -80,6 +80,7 @@ from .prune import (
 )
 from .prune_diagnostics import describe_prune_failure
 from .staged_prune import DEFAULT_STAGE_TIMEOUT, StageRequest
+from .disk_blobs import DiskBlobRequest, DiskBlobPartialError, plan_disk_blobs, apply_disk_blob_plan
 from .transfer import (
     TransferError,
     TransferOperationalError,
@@ -155,14 +156,14 @@ class CliUsageError(ValueError):
 
 def parse_command(
     arguments: Sequence[str],
-) -> CommandRequest | TransferRequest | InspectionRequest | MoveCommandRequest | MoveRepairCommandRequest | PruneRequest | StageRequest:
+) -> CommandRequest | TransferRequest | InspectionRequest | MoveCommandRequest | MoveRepairCommandRequest | PruneRequest | StageRequest | DiskBlobRequest:
     """Parse one cleanup, transfer, inspection, move, or move-repair command.
 
     Parameters: ``arguments`` is an argv sequence excluding the program name.
     Returns a :class:`CommandRequest`, :class:`TransferRequest`,
     :class:`InspectionRequest`, :class:`MoveCommandRequest`,
     :class:`MoveRepairCommandRequest`, :class:`PruneRequest`, or
-    :class:`StageRequest` with validated
+    :class:`StageRequest`, or :class:`DiskBlobRequest` with validated
     fields; cleanup requests use a concrete environment-selected database string
     when their option is omitted. Every request accepts an absolute ``work_dir``
     for CLI work placement; execution validates its privacy and local scratch.
@@ -185,6 +186,8 @@ def parse_command(
     if values and values[0] in {"list-projects", "show-project", "show-session", "list-sessions"}:
         return _parse_inspection_command(values)
     if values and values[0] == "prune":
+        if len(values) > 1 and values[1] == "disk-blobs":
+            return _parse_disk_blob_command(values)
         if len(values) > 1 and values[1] in {"update", "status", "rollback", "discard"}:
             return _parse_staged_command(values)
         return _parse_prune_command(values)
@@ -451,6 +454,46 @@ def _parse_staged_command(arguments: list[str]) -> StageRequest:
     )
 
 
+def _parse_disk_blob_command(arguments: list[str]) -> DiskBlobRequest:
+    """Validate explicit disk-sweep paths/options without filesystem access.
+
+    Returns a preview-only request unless --delete is supplied. Both --db and
+    --blob-dir are required; --yes bypasses confirmation only with --delete.
+    Unknown, duplicate, relative or malformed options raise CliUsageError.
+    """
+    command = "prune disk-blobs"
+    allowed = {"db", "blob-dir", "delete", "yes", "list-references", "timeout-seconds"}
+    booleans = {"delete", "yes", "list-references"}
+    options = {}
+    index = 2
+    while index < len(arguments):
+        name = arguments[index][2:] if arguments[index].startswith("--") else ""
+        if name not in allowed or name in options:
+            raise CliUsageError(command, "Unknown, duplicate or positional disk blob option.")
+        if name in booleans:
+            options[name] = True
+            index += 1
+        else:
+            if index + 1 >= len(arguments) or arguments[index + 1].startswith("--"):
+                raise CliUsageError(command, "A disk blob option is missing its value.")
+            options[name] = arguments[index + 1]
+            index += 2
+    if not {"db", "blob-dir"} <= options.keys():
+        raise CliUsageError(command, "Disk blob sweeps require explicit --db and --blob-dir.")
+    if options.get("yes") and not options.get("delete"):
+        raise CliUsageError(command, "--yes requires --delete for disk blobs.")
+    try:
+        timeout = parse_prune_timeout(options.get("timeout-seconds", PRUNE_TIMEOUT_SECONDS))
+    except PruneError as error:
+        raise CliUsageError(command, str(error)) from error
+    return DiskBlobRequest(
+        _absolute_path(str(options["db"]), command, "db"),
+        _absolute_path(str(options["blob-dir"]), command, "blob-dir"),
+        bool(options.get("delete")), bool(options.get("yes")),
+        bool(options.get("list-references")), timeout,
+    )
+
+
 def render_json(result: Result) -> str:
     """Serialize one result as deterministic, ASCII-safe, bounded JSON.
 
@@ -596,7 +639,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return EXIT_PRECONDITION_REFUSED
 
 
-def _dispatch_request(request: CommandRequest | TransferRequest | InspectionRequest | PruneRequest | MoveCommandRequest | MoveRepairCommandRequest | StageRequest) -> int:
+def _dispatch_request(request: CommandRequest | TransferRequest | InspectionRequest | PruneRequest | MoveCommandRequest | MoveRepairCommandRequest | StageRequest | DiskBlobRequest) -> int:
     """Execute a parsed request within its selected CLI temporary environment."""
     if isinstance(request, StageRequest) or isinstance(request, PruneRequest) and request.staged:
         return _execute_staged(request)
@@ -606,6 +649,8 @@ def _dispatch_request(request: CommandRequest | TransferRequest | InspectionRequ
         return _execute_inspection(request)
     if isinstance(request, PruneRequest):
         return _execute_prune(request)
+    if isinstance(request, DiskBlobRequest):
+        return _execute_disk_blobs(request)
     if isinstance(request, MoveCommandRequest):
         return execute_move(request, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
     if isinstance(request, MoveRepairCommandRequest):
@@ -786,7 +831,7 @@ def _execute_prune(request: PruneRequest) -> int:
     try:
         reviewed = plan_prune(request)
         _render_prune_preview(reviewed, sys.stdout)
-        if reviewed.preview.sessions_to_prune == 0 and not (
+        if reviewed.preview.sessions_to_prune == 0 and not reviewed.evidence.selected_blobs and not (
             request.vacuum or request.vacuum_only
         ):
             outcome = apply_prune_plan(reviewed)
@@ -819,6 +864,79 @@ def _execute_prune(request: PruneRequest) -> int:
     except PruneError as error:
         sys.stderr.write(f"opencode-db: {error}\n")
         return EXIT_PRECONDITION_REFUSED
+
+
+def _execute_disk_blobs(request: DiskBlobRequest) -> int:
+    """Preview disk references/orphans, then optionally authorize exact unlinks.
+
+    Returns standard success/refusal/operational exit classes. Preview is the
+    default and is flushed before confirmation or deletion. Offline/exclusive
+    directory ownership is an operator contract, never a process/shutdown probe.
+    Filesystem failure/interruption reports confirmed irreversible deletion
+    counts; rerunning starts with a fresh inventory, not a rollback.
+    """
+    confirmed = None
+    try:
+        plan = plan_disk_blobs(request)
+        lines = [
+            "opencode-db: disk blob preview",
+            "database: " + json.dumps(str(plan.database), ensure_ascii=True),
+            "blob_directory: " + json.dumps(str(plan.directory), ensure_ascii=True),
+            f"external_catalog_rows: {plan.catalog_rows}",
+            f"referenced_blob_hashes: {len(plan.references)}",
+            f"missing_referenced_files: {len(plan.missing)}",
+            f"unreferenced_blob_files: {len(plan.selected)}",
+            f"unreferenced_blob_bytes: {sum(item.size for item in plan.selected)}",
+            f"ignored_entries: {plan.ignored_entries}",
+        ]
+        def write_line(line):
+            rendered = line + "\n"
+            if sys.stdout.write(rendered) != len(rendered):
+                raise PruneOperationalError("could not write disk blob output")
+        for line in lines:
+            write_line(line)
+        for label, names in (
+            ("referenced_blob", plan.references if request.list_references else ()),
+            ("missing_referenced_blob", plan.missing),
+            ("unreferenced_blob", (item.name for item in plan.selected)),
+        ):
+            for name in names:
+                write_line(label + ": " + json.dumps(str(plan.directory / name), ensure_ascii=True))
+        sys.stdout.flush()
+        if not request.delete:
+            sys.stdout.write("preview_only: yes; rerun with --delete to authorize removal\n")
+            return 0
+        if plan.selected and not request.yes:
+            if not (_is_terminal(sys.stdin) and _is_terminal(sys.stdout)):
+                raise PruneError("disk blob deletion requires terminal authorization or --yes")
+            prompt = "Delete unreferenced disk blobs from this database's exclusive directory? [y/N] "
+            if sys.stdout.write(prompt) != len(prompt):
+                raise PruneOperationalError("could not write disk blob confirmation")
+            sys.stdout.flush()
+            if sys.stdin.readline() not in ("y\n", "y\r", "y\r\n"):
+                raise PruneError("disk blob deletion cancelled; no files were deleted")
+        deleted, size = apply_disk_blob_plan(plan)
+        confirmed = (deleted, size)
+        write_line(f"deleted_blob_files: {deleted}")
+        write_line(f"deleted_blob_bytes: {size}")
+        sys.stdout.flush()
+        return 0
+    except DiskBlobPartialError as error:
+        sys.stderr.write(f"opencode-db: {error}\nconfirmed_deleted_blob_files: {error.deleted_files}\nconfirmed_deleted_blob_bytes: {error.deleted_bytes}\n")
+        return EXIT_OPERATIONAL_FAILURE
+    except PruneOperationalError as error:
+        sys.stderr.write(f"opencode-db: {error}\n")
+        if confirmed is not None:
+            sys.stderr.write(f"confirmed_deleted_blob_files: {confirmed[0]}\nconfirmed_deleted_blob_bytes: {confirmed[1]}\n")
+        return EXIT_OPERATIONAL_FAILURE
+    except PruneError as error:
+        sys.stderr.write(f"opencode-db: {error}\n")
+        return EXIT_PRECONDITION_REFUSED
+    except (OSError, ValueError, KeyboardInterrupt):
+        sys.stderr.write("opencode-db: disk blob command interrupted or output failed; rerun inventory before retrying\n")
+        if confirmed is not None:
+            sys.stderr.write(f"confirmed_deleted_blob_files: {confirmed[0]}\nconfirmed_deleted_blob_bytes: {confirmed[1]}\n")
+        return EXIT_OPERATIONAL_FAILURE
 
 
 def _render_prune_preview(reviewed: ReviewedPrunePlan, stdout: object) -> None:
@@ -855,6 +973,7 @@ def _render_prune_preview(reviewed: ReviewedPrunePlan, stdout: object) -> None:
                     )
                 )
             lines.extend(_target_size_lines(preview.target_size_reached))
+            lines.extend(_blob_lines(preview.blobs))
         rendered = "\n".join(lines) + "\n"
         if stdout.write(rendered) != len(rendered):
             raise PruneOperationalError("could not write prune preview", phase="preview_output")
@@ -896,6 +1015,9 @@ def _prune_confirmation_prompt(reviewed: ReviewedPrunePlan) -> str:
     the reviewed request carries the vacuum option. Returns the terminal prompt
     for a prune, vacuum, or both; it performs no I/O and exposes no private evidence.
     """
+    if reviewed.evidence.selected_blobs:
+        suffix = " and vacuum database" if reviewed.request.vacuum else ""
+        return f"Prune matching sessions and zero-reference database blobs{suffix}? [y/N] "
     if reviewed.preview.sessions_to_prune == 0:
         return "Vacuum database? [y/N] "
     if reviewed.request.vacuum:
@@ -954,6 +1076,7 @@ def _render_prune_outcome(request: PruneRequest, outcome: PruneOutcome) -> str:
     if physical_bytes is not None:
         lines.append(f"physical_database_bytes_after_vacuum: {physical_bytes}")
     lines.extend(_target_size_lines(outcome.target_size_reached))
+    lines.extend(_blob_lines(outcome.blobs))
     return "\n".join(lines) + "\n"
 
 
@@ -963,7 +1086,23 @@ def _target_size_lines(reached: bool | None) -> list[str]:
         return []
     lines = [f"target_size_reached: {'yes' if reached else 'no'}"]
     if not reached:
-        lines.append("size_target_unreachable: protected latest sessions exceed the logical target")
+        lines.append("size_target_unreachable: protected latest sessions or retained shared state exceed the logical target")
+    return lines
+
+
+def _blob_lines(summaries) -> list[str]:
+    """Render content-free per-storage reference/deletion accounting, without I/O."""
+    lines = []
+    for summary in summaries:
+        lines.extend((
+            f"{summary.table}_hashes_before: {summary.blobs_before}",
+            f"{summary.table}_references_before: {summary.references_before}",
+            f"{summary.table}_hashes_to_delete: {summary.blobs_to_delete}",
+            f"{summary.table}_logical_bytes_to_delete: {summary.logical_bytes_to_delete}",
+            f"{summary.table}_hashes_after: {summary.blobs_after}",
+        ))
+        if summary.external:
+            lines.append(f"{summary.table}_external_files_deleted: 0")
     return lines
 
 
@@ -1636,7 +1775,7 @@ def _wants_help(values: Sequence[str]) -> bool:
 def _help_text(values: Sequence[str]) -> str:
     top_level = {"mv", "repair-move", "export", "import", "list-projects", "show-project", "show-session", "list-sessions", "prune"}
     command = values[0] if values and values[0] in top_level else " ".join(values[:2])
-    if len(values) > 1 and values[0] == "prune" and values[1] in {"update", "status", "rollback", "discard"}:
+    if len(values) > 1 and values[0] == "prune" and values[1] in {"update", "status", "rollback", "discard", "disk-blobs"}:
         command = "prune " + values[1]
     synopses = {
         "mv": "opencode-db mv --project-id ID --target-project-dir ABSOLUTE_TARGET_PROJECT_DIR [--db ABSOLUTE_DB] [--method sibling] [--application-timeout-seconds SECONDS] [--yes] [--progress]",
@@ -1646,6 +1785,7 @@ def _help_text(values: Sequence[str]) -> str:
         "show-session": "opencode-db show-session [--db ABSOLUTE_DB] --session-id ID [--estimate-session-size]",
         "list-sessions": "opencode-db list-sessions [--db ABSOLUTE_DB] [--estimate-session-size] [--project-id ID]",
         "prune": "opencode-db prune [--db ABSOLUTE_DB] ([--project-id ID] (--oldest N|TIME | --keep-newest N|TIME | --target-size N[B|KiB|MiB|GiB|TiB] [--keep-latest-per-project]) [--estimate-size] [--vacuum] | --vacuum-only) [--timeout-seconds SECONDS] [--yes]",
+        "prune disk-blobs": "opencode-db prune disk-blobs --db ABSOLUTE_DB --blob-dir ABSOLUTE_BLOB_DIR [--list-references] [--delete [--yes]] [--timeout-seconds SECONDS]",
         "export": "opencode-db export [--db ABSOLUTE_DB] --project-dir ABSOLUTE_PROJECT_DIR --export-dir ABSOLUTE_EXPORT_DIR",
         "import": "opencode-db import --target-project-dir ABSOLUTE_TARGET_PROJECT_DIR [--db ABSOLUTE_DB] --import ABSOLUTE_IMPORT_FILE",
         "cleanup preview": "opencode-db cleanup preview [--database ABSOLUTE_PATH] [--scratch-dir ABSOLUTE_PATH] [--deadline-seconds N] [--json]",
@@ -1657,6 +1797,16 @@ def _help_text(values: Sequence[str]) -> str:
         "cleanup prune-backup": "opencode-db cleanup prune-backup [--database ABSOLUTE_PATH] --snapshot ID [--json]",
     }
     details = {
+        "prune disk-blobs": (
+            "Preview only by default. --list-references lists every catalog-accounted file.\n"
+            "--delete removes only direct regular SHA-256-named files absent from blob_v2;\n"
+            "orphan content must match its filename. Missing/malformed catalogs refuse.\n"
+            "Stop all database/blob writers first. The directory must belong exclusively\n"
+            "to this runtime database, not a shared directory or a migration copy.\n"
+            "All catalog rows protect their file, regardless of session labels. No database\n"
+            "rows change. Symlinks, unknown files and subdirectories are preserved.\n"
+            "Deletion is irreversible; failures report confirmed counts. Rerun inventory to retry."
+        ),
         "prune": (
             "Preview fields: sessions_to_prune, sessions_to_keep, "
             "oldest_surviving_session_updated, and optional projected logical bytes.\n"
@@ -1665,9 +1815,12 @@ def _help_text(values: Sequence[str]) -> str:
             "sessions until the logical session-data target is met. An unreachable target\n"
             "is reported without deleting protected sessions. --vacuum shrinks physical size.\n"
             "--yes bypasses only the prompt; zero matches skip confirmation unless "
-            "--vacuum remains. --vacuum-only compacts without deleting sessions, and "
+            "--vacuum or orphan database blobs remain. --vacuum-only compacts without deleting rows, and "
             "stale previews refuse with instructions to rerun.\n"
             "--staged keeps the WAL source usable and prunes a private copy; it requires --work-dir.\n"
+            "Pruning collects zero-reference database blobs across retained state/history.\n"
+            "External references do not protect sessions. External files are never touched;\n"
+            "use prune disk-blobs separately on the offline runtime database and exclusive root.\n"
             "--progress reports staged phases. Staged phases default to 86400 seconds.\n"
             "Use prune update for timestamp-only catch-up; unchanged-timestamp edits may be missed.\n"
             "Stop OpenCode before update --install or rollback; the tool does not coordinate shutdown."
@@ -1727,6 +1880,8 @@ def _help_text(values: Sequence[str]) -> str:
         "--deadline-seconds to adjust the four-hour preview/resume default (max 86400).\n"
         "Initial source capture must finish first; partial capture is not resumable.\n"
     )
+    if command == "prune disk-blobs":
+        return synopses[command] + "\n" + details[command] + "\n"
     if command.startswith("prune ") and command in synopses:
         return synopses[command] + "\nTimestamp-only sync can miss edits without activity changes. Stop OpenCode for --install/rollback.\n" + (
             "\n" + staged_help if command == "prune update" else ""

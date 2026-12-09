@@ -26,6 +26,7 @@ from .transfer import (
     _quote,
 )
 from .session_schema import SessionLayout, resolve_layout, schema_identity, session_relation
+from .blob_gc import BlobInventory, BlobState, BlobSummary, delete_scheduled
 
 _MAX_VALUE = (1 << 63) - 1
 _MAX_NUMERIC_DIGITS = len(str(_MAX_VALUE))
@@ -116,7 +117,10 @@ class PruneRequest:
     planning/application refuse staged requests rather than touching the source.
     ``keep_latest_per_project`` optionally protects the latest activity-ranked
     session in each scoped project during target-size selection, even when that
-    floor cannot fit the logical session-data budget.
+    floor cannot fit the logical session/blob budget. ``gc_blobs`` defaults true
+    and collects zero-reference database blobs after accounting for retained
+    state/history; false preserves the older staged-job policy. Neither value
+    authorizes external-file or external-catalog deletion. Vacuum-only skips GC.
     The value has no SQLite or filesystem side effects.
     """
 
@@ -135,6 +139,7 @@ class PruneRequest:
     staged: bool = False
     progress: bool = False
     keep_latest_per_project: bool = False
+    gc_blobs: bool = True
 
 
 @dataclass(frozen=True)
@@ -161,7 +166,8 @@ class PrunePreview:
     ``None``.  Projected logical fields are populated only when size estimates
     were requested.  Constructing the value performs no I/O or mutation.
     ``target_size_reached`` reports whether the protected size selection fits
-    its logical session-data budget; it is ``None`` for other requests.
+    its logical session/blob budget; it is ``None`` for other requests.
+    ``blobs`` reports content-free reference/deletion accounting per storage type.
     """
 
     sessions_to_prune: int
@@ -170,6 +176,7 @@ class PrunePreview:
     projected_logical_bytes_deleted: int | None
     projected_logical_database_bytes_after_prune: int | None
     target_size_reached: bool | None = None
+    blobs: tuple[BlobSummary, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -182,12 +189,16 @@ class PruneEvidence:
     otherwise ``None``. The value neither authorizes nor performs a mutation.
     ``schema_identity`` privately binds the inspected SQLite object definitions
     so a changed storage layout cannot reuse an older reviewed selection.
+    ``selected_blobs`` privately binds exact scheduled rows; ``blob_fingerprint``
+    binds blob sizes and the reference graph for writer-side revalidation.
     """
 
     now_ms: int | None
     selected_session_ids: tuple[str, ...] = field(repr=False)
     preview: PrunePreview
     schema_identity: str | None = field(default=None, repr=False)
+    selected_blobs: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    blob_fingerprint: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -222,6 +233,7 @@ class PruneOutcome:
     vacuum. Constructing the result has no side effects.
     ``target_size_reached`` preserves the reviewed protected-size outcome, even
     when that retention floor exceeds the target; other requests return ``None``.
+    ``blobs`` preserves the reviewed per-storage reference/deletion accounting.
     """
 
     deleted_sessions: int
@@ -229,6 +241,7 @@ class PruneOutcome:
     logical_database_bytes: int | None
     physical_database_bytes: int | None = None
     target_size_reached: bool | None = None
+    blobs: tuple[BlobSummary, ...] = ()
 
 
 def parse_selector(value: str) -> tuple[str, int]:
@@ -305,7 +318,8 @@ def session_logical_bytes(connection: sqlite3.Connection, session_id: str) -> in
     SQLite record headers, pages, indexes, freelist, and WAL bytes are excluded.
     Matching legacy/native IDs are one logical session whose estimate includes
     both stored families. Shared blobs and independently labeled records remain
-    global and are not included in a deletable-session budget.
+    global and are not attributed to individual sessions. Prune target selection
+    accounts for shared database blobs separately, once per reachable hash.
     Raises :class:`PruneError` for malformed schema metadata. It reads only
     aggregate byte lengths and does not render persisted values.
     """
@@ -474,6 +488,7 @@ def prune_sessions(
     keep_newest: str | None = None,
     target_size: str | None = None,
     keep_latest_per_project: bool = False,
+    gc_blobs: bool = True,
     estimate_size: bool = False,
     vacuum: bool = False,
     now_ms: int | None = None,
@@ -487,7 +502,9 @@ def prune_sessions(
     selector is supplied unless ``vacuum_only`` is set;
     ``keep_latest_per_project`` protects one latest session per scoped project
     with ``target_size`` and reports an unattainable target without deleting the
-    floor; ``estimate_size``
+    floor; ``gc_blobs`` collects zero-reference database payloads by default,
+    without retaining sessions for external catalog labels or touching disk blobs;
+    ``estimate_size``
     enables human reporting; ``vacuum`` requests post-commit physical
     compaction; ``vacuum_only`` requests physical
     compaction without a selector or deletion; ``now_ms`` optionally fixes the
@@ -512,6 +529,7 @@ def prune_sessions(
             keep_newest=keep_newest,
             target_size=target_size,
             keep_latest_per_project=keep_latest_per_project,
+            gc_blobs=gc_blobs,
             estimate_size=estimate_size,
             vacuum=vacuum,
             timeout_seconds=timeout_seconds,
@@ -527,7 +545,8 @@ def plan_prune(request: PruneRequest, *, now_ms: int | None = None) -> ReviewedP
 
     Parameters: ``request`` identifies an existing selected database, optional
     project scope, one retention selector or vacuum-only mode, size/vacuum
-    options, and an optional latest-per-project floor for target-size selection;
+    options, database-blob reference accounting, and an optional latest-per-project
+    floor for target-size selection;
     ``now_ms`` optionally supplies the single clock value used by time-based
     ``keep_newest`` selection and is ignored by selectors that do not use time.
     Returns immutable :class:`ReviewedPrunePlan` evidence that authorizes no
@@ -595,7 +614,8 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
     cleanup failures; and raises :class:`PruneCommittedError` if post-commit
     work fails. It opens SQLite ``mode=rw`` and acquires a writer transaction
     only after review. A normal request deletes known selected state after exact
-    revalidation; vacuum-only mode revalidates without selecting or deleting rows.
+    revalidation, including exact blob selection and its private reference graph;
+    vacuum-only mode revalidates without selecting or deleting rows.
     Every uncommitted change is rolled back.
     """
     if not isinstance(reviewed, ReviewedPrunePlan):
@@ -610,7 +630,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
     clock_required = reviewed.selector.name == "keep_newest" and reviewed.selector.kind == "time"
     if clock_required != (type(reviewed.evidence.now_ms) is int):
         raise PruneError("prune reviewed plan is malformed")
-    if not reviewed.evidence.selected_session_ids and not _vacuum_requested(
+    if not reviewed.evidence.selected_session_ids and not reviewed.evidence.selected_blobs and not _vacuum_requested(
         reviewed.request
     ):
         return _outcome_from_evidence(reviewed.evidence)
@@ -639,7 +659,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
         if not _same_reviewed_evidence(reviewed.evidence, current):
             raise PruneError("prune preview is stale: rerun the command")
         deleted_ids = current.selected_session_ids
-        if deleted_ids:
+        if deleted_ids or current.selected_blobs:
             phase = "selection"
             _prepare_selection(connection, deleted_ids, deadline)
             _refuse_retained_session_children(connection)
@@ -666,6 +686,9 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 f"(SELECT id FROM temp.{_quote(_SELECTION_TABLE)}) LIMIT 1"
             ).fetchone() is not None:
                 raise PruneError("session deletion did not match selected sessions")
+            if current.selected_blobs:
+                phase = "deleting_blobs"
+                delete_scheduled(connection, current.selected_blobs, lambda: _check_prune_deadline(deadline))
             _check_prune_deadline(deadline)
             phase = "post_delete_validation"
             _validate_for_prune(connection)
@@ -683,6 +706,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 logical_database_bytes,
                 None,
                 current.preview.target_size_reached,
+                current.preview.blobs,
             )
             remaining_commit_timeout_ms = int((deadline - time.monotonic()) * 1000)
             phase = "commit"
@@ -702,6 +726,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 logical_database_bytes,
                 None,
                 current.preview.target_size_reached,
+                current.preview.blobs,
             )
         assert outcome is not None
         phase = "application_cleanup"
@@ -719,7 +744,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 if committed:
                     failure = "vacuum timed out" if timed_out else "vacuum failed"
                     raise PruneCommittedError(
-                        f"sessions were pruned but {failure}; do not repeat the prune request; rerun with --vacuum-only",
+                        f"{_committed_subject(outcome)} but {failure}; do not repeat the prune request; rerun with --vacuum-only",
                         outcome,
                     ) from error
                 message = (
@@ -736,7 +761,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
         if committed:
             assert outcome is not None
             raise PruneCommittedError(
-                "sessions were pruned but post-commit work failed; do not repeat the prune request",
+                f"{_committed_subject(outcome)} but post-commit work failed; do not repeat the prune request",
                 outcome,
             ) from error
         if (
@@ -755,7 +780,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
         if committed:
             assert outcome is not None
             raise PruneCommittedError(
-                "sessions were pruned but post-commit work failed; do not repeat the prune request",
+                f"{_committed_subject(outcome)} but post-commit work failed; do not repeat the prune request",
                 outcome,
             ) from error
         sqlite_code = getattr(error, "sqlite_errorcode", None)
@@ -779,6 +804,11 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
         except PruneOperationalError as error:
             _failure_context(error, "application_cleanup", timeout_seconds, database_path=path)
             raise
+
+
+def _committed_subject(outcome: PruneOutcome) -> str:
+    """Describe committed session/blob changes without claiming nonexistent session deletion."""
+    return "sessions were pruned" if outcome.deleted_sessions else "database blobs were pruned"
 
 
 def _failure_context(error: BaseException | None, phase: str, timeout_seconds: float, *, step: str | None = None, database_path: Path | None = None) -> None:
@@ -834,6 +864,8 @@ def _normalize_selector(request: PruneRequest) -> PruneSelector:
     """Return the parsed selector retained in reviewed immutable evidence."""
     if type(request.keep_latest_per_project) is not bool:
         raise PruneError("keep-latest-per-project flag must be boolean")
+    if type(request.gc_blobs) is not bool:
+        raise PruneError("blob collection flag must be boolean")
     if request.staged:
         raise PruneError("staged requests must use the staged preparation/update workflow")
     if request.vacuum_only:
@@ -914,13 +946,20 @@ def _evaluate_prune(
         _validate_logical_size_evidence(
             candidates, logical_sizes, evidence_bytes, deadline
         )
+    inventory = blob_inventory(connection, deadline=deadline) if request.gc_blobs else None
+    gc = inventory.state() if inventory is not None else None
+    blob_budget = gc if request.project_id is None or inventory is None else inventory.state({key for key, _ in candidates})
     deleted_ids = tuple(
         _select_deleted_ids(
             candidates, selector, logical_sizes, now_ms=now_ms, deadline=deadline,
             protected_ids=protected_ids if request.keep_latest_per_project else None,
+            blob_state=blob_budget,
         )
     )
     selected = set(deleted_ids)
+    if gc is not None and (selector.name != "target_size" or gc is not blob_budget):
+        for identifier in deleted_ids:
+            gc.remove_session(identifier)
     oldest_survivor: int | None = None
     for session_id, updated in reversed(candidates):
         _check_prune_deadline(deadline)
@@ -930,16 +969,19 @@ def _evaluate_prune(
     deleted_bytes: int | None = None
     database_after: int | None = None
     target_size_reached: bool | None = None
-    if request.keep_latest_per_project:
+    if selector.name == "target_size" and (request.keep_latest_per_project or gc is not None):
         assert logical_sizes is not None
         target_size_reached = (
             sum(logical_sizes.values()) - sum(logical_sizes[session_id] for session_id in deleted_ids)
+            + (blob_budget.remaining_bytes if blob_budget is not None else 0)
             <= selector.value
         )
         _check_prune_deadline(deadline)
     if request.estimate_size:
         assert logical_sizes is not None
         deleted_bytes = sum(logical_sizes[session_id] for session_id in deleted_ids)
+        if gc is not None:
+            deleted_bytes += sum(inventory.sizes[key] for key in gc.deleted)
         _check_prune_deadline(deadline)
         database_total = database_logical_bytes(connection, deadline=deadline)
         if database_total < deleted_bytes:
@@ -955,8 +997,11 @@ def _evaluate_prune(
             deleted_bytes,
             database_after,
             target_size_reached,
+            gc.summaries() if gc is not None else (),
         ),
         schema_identity(connection),
+        tuple(sorted(gc.deleted)) if gc is not None else (),
+        inventory.fingerprint() if inventory is not None else None,
     )
 
 
@@ -984,6 +1029,8 @@ def _same_reviewed_evidence(expected: PruneEvidence, current: PruneEvidence) -> 
         expected.selected_session_ids == current.selected_session_ids
         and expected.preview == current.preview
         and expected.schema_identity == current.schema_identity
+        and expected.selected_blobs == current.selected_blobs
+        and expected.blob_fingerprint == current.blob_fingerprint
     )
 
 
@@ -995,6 +1042,7 @@ def _outcome_from_evidence(evidence: PruneEvidence) -> PruneOutcome:
         evidence.preview.projected_logical_database_bytes_after_prune,
         None,
         evidence.preview.target_size_reached,
+        evidence.preview.blobs,
     )
 
 
@@ -1051,7 +1099,7 @@ def _cleanup_prune_connection(
     )
     if committed_outcome is not None:
         committed = PruneCommittedError(
-            "sessions were pruned but application cleanup failed; do not repeat the prune request",
+            f"{_committed_subject(committed_outcome)} but application cleanup failed; do not repeat the prune request",
             committed_outcome,
         )
         committed.cleanup_error = failure
@@ -1200,6 +1248,7 @@ def _select_deleted_ids(
     now_ms: int | None,
     deadline: float | None = None,
     protected_ids: set[str] | None = None,
+    blob_state: BlobState | None = None,
 ) -> list[str]:
     if selector.name == "oldest":
         return _oldest_selection(candidates, selector.kind, selector.value)
@@ -1208,6 +1257,19 @@ def _select_deleted_ids(
     if selector.name == "target_size":
         if logical_sizes is None:
             raise AssertionError("target-size selection requires logical estimates")
+        if blob_state is not None:
+            retained = sum(logical_sizes.values())
+            selected = []
+            for session_id, _updated in reversed(candidates):
+                _check_prune_deadline(deadline)
+                if retained + blob_state.remaining_bytes <= selector.value:
+                    break
+                if protected_ids is not None and session_id in protected_ids:
+                    continue
+                selected.append(session_id)
+                retained -= logical_sizes[session_id]
+                blob_state.remove_session(session_id)
+            return selected
         if protected_ids is not None:
             retained = sum(logical_sizes.values())
             selected: list[str] = []
@@ -1233,6 +1295,24 @@ def _select_deleted_ids(
             retained += estimate
         return []
     raise AssertionError("unknown selector")
+
+
+def blob_inventory(connection: sqlite3.Connection, *, deadline: float | None = None,
+                   references: sqlite3.Connection | None = None, additional: sqlite3.Connection | None = None) -> BlobInventory | None:
+    """Collect bounded blob references for native layouts, without deleting rows.
+
+    ``connection`` supplies shared storage; optional ``references`` supplies a
+    staged candidate's retained rows, and ``additional`` its existing blobs.
+    Returns None for layouts without database blob storage. Transfer metadata
+    errors become PruneError; deadline/SQLite failures propagate. No file access.
+    """
+    layout = _layout(connection)
+    if not layout.shared:
+        return None
+    try:
+        return BlobInventory(connection, references or connection, layout, lambda: _check_prune_deadline(deadline), additional=additional)
+    except TransferError as error:
+        raise PruneError(str(error)) from error
 
 
 def _oldest_selection(

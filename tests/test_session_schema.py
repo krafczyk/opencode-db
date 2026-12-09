@@ -152,8 +152,8 @@ class SessionSchemaTests(unittest.TestCase):
         self.assertIn("assistant: inline fallback", inspect.inspect_database(database, "show-session", session_id="latest"))
         self.assertIn("project_id: a", inspect.inspect_database(database, "list-projects", estimate_project_size=True))
 
-    def test_unreferenced_shared_blobs_are_not_implicitly_garbage_collected(self):
-        """Session deletion must not infer a shared payload's complete reference graph."""
+    def test_unreferenced_shared_blobs_are_garbage_collected(self):
+        """Delete orphan shared payloads but preserve values referenced by retained state."""
         database, _ = self.fixture(parts=True)
         with closing(sqlite3.connect(database)) as db:
             db.execute("INSERT INTO blob VALUES ('unreferenced',X'0102')")
@@ -161,8 +161,8 @@ class SessionSchemaTests(unittest.TestCase):
             db.commit()
         prune.prune_sessions(database, target_size="1B", keep_latest_per_project=True, vacuum=True)
         with closing(sqlite3.connect(database)) as db:
-            self.assertIsNotNone(db.execute("SELECT 1 FROM blob WHERE hash='unreferenced'").fetchone())
-            self.assertIsNotNone(db.execute("SELECT 1 FROM instruction_blob WHERE hash='unreferenced'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM blob WHERE hash='unreferenced'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM instruction_blob WHERE hash='unreferenced'").fetchone())
 
     def test_unknown_tables_partial_layouts_and_migrated_missing_tables_refuse(self):
         """Known layouts are explicit, not an allow-any-existing-table deletion rule."""
@@ -243,6 +243,8 @@ class SessionSchemaTests(unittest.TestCase):
             db.execute("INSERT INTO blob VALUES ('new-shared',?)", (b"n" * 8192,))
             db.execute("INSERT INTO instruction_blob VALUES ('new-baseline',?)", ('"' + 'x'*8192 + '"',))
             db.execute("UPDATE session_v2 SET time_updated=20 WHERE id='old'")
+            db.execute("UPDATE instruction_state SET current_values=? WHERE session_id='old'", ('{"fixture":"new-baseline"}',))
+            db.execute("UPDATE session_message SET data=? WHERE id='msg-old'", ('{"uri":"media:new-shared"}',))
             db.commit()
         with stage.job_lock(job), patch.object(stage,"_validate_image",side_effect=RuntimeError("reject update")):
             with self.assertRaisesRegex(RuntimeError,"reject update"):

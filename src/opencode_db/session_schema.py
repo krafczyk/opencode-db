@@ -24,7 +24,7 @@ class SessionLayout:
     ``name`` identifies the supported family. ``roots`` orders authoritative
     session tables first. ``owned`` lists physical table/owner-column pairs in
     child-before-parent deletion order. ``shared`` contains retained global blob
-    tables; ``independent`` contains mutable records whose session_id is a label,
+    tables subject to separate reference accounting; ``independent`` contains mutable records whose session_id is a label,
     not ownership (automations and the external blob catalog). Construction
     performs no I/O; use :func:`resolve_layout` to validate.
     """
@@ -105,7 +105,8 @@ def resolve_layout(connection: sqlite3.Connection) -> SessionLayout:
     legacy coexistence, instruction state, inboxes and known optional later owned
     tables. A partial recognized family, unknown session-linked table, trigger,
     or incompatible ownership raises a bounded TransferError before mutation.
-    Shared blobs are retained, not garbage-collected. No migration is performed.
+    Shared blobs are not session-owned; blob_gc resolves their references before
+    pruning schedules any deletion. This resolver performs no GC or migration.
     """
     tables = _table_names(connection)
     if "session_v2" not in tables:
@@ -160,6 +161,12 @@ def resolve_layout(connection: sqlite3.Connection) -> SessionLayout:
         if tables[name] is None or "VIRTUAL TABLE" in tables[name].upper():
             raise TransferError("database session schema is incompatible")
     known = set(owned) | set(shared) | set(independent)
+    for name in known:
+        for foreign_key in connection.execute(f"PRAGMA foreign_key_list({_quote(name)})"):
+            if foreign_key[2].lower() in shared and (
+                name, foreign_key[2].lower(), foreign_key[3].lower(), foreign_key[4]
+            ) != ("blob_ref", "blob", "hash", "hash"):
+                raise TransferError("database session schema is incompatible: unsupported shared-blob foreign key")
     for name in (*independent, *shared):
         if any(row[2].lower() in owned for row in connection.execute(f"PRAGMA foreign_key_list({_quote(name)})")):
             raise TransferError("database session schema is incompatible: non-owned table has session foreign key")

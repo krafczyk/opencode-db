@@ -20,7 +20,8 @@ import struct
 import time
 
 from .artifacts import _fsync_directory, _read_canonical_json, _write_json, new_artifact_id
-from .prune import PruneError, PruneOperationalError, PruneRequest, ReviewedPrunePlan, _layout, _validate_global_session_ids, _validate_prune_database_health, _vacuum, apply_prune_plan, parse_prune_timeout, plan_prune
+from .prune import PruneError, PruneOperationalError, PruneRequest, ReviewedPrunePlan, _layout, _validate_global_session_ids, _validate_prune_database_health, _vacuum, apply_prune_plan, blob_inventory, parse_prune_timeout, plan_prune
+from .blob_gc import delete_scheduled
 from .target import admit_scratch, ensure_private_directory, require_capacity, resolve_recorded_target, resolve_target, validate_work_directory
 from .transfer import CHILD_SESSION_TABLES, SESSION_SELECTOR_COLUMNS, _quote
 from .session_schema import nullable_owner, session_relation
@@ -34,7 +35,7 @@ _ID = re.compile(r"prune-\d{8}T\d{6}Z-[0-9a-f]{24}")
 _META_KEYS = {"phase", "schema", "source_digest", "candidate_sha256", "now_ms", "generation", "result", "cursor_sha256", "job_sha256"}
 _PHASES = {"snapshot", "planning", "pruning", "pruned", "vacuum", "sealing", "ready", "installed", "rolled_back"}
 _MANIFEST_KEYS = {"schema_version", "operation_id", "target", "target_id", "host", "policy", "detection"}
-_RESULT_KEYS = {"pruned_sessions", "new_sessions", "updated_sessions", "restored_pruned_sessions", "dependency_sessions_restored", "deleted_source_sessions", "target_size_reached"}
+_RESULT_KEYS = {"pruned_sessions", "new_sessions", "updated_sessions", "restored_pruned_sessions", "dependency_sessions_restored", "deleted_source_sessions", "target_size_reached", "database_blobs_deleted"}
 _POLICY_KEYS = {"project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only"}
 
 
@@ -73,6 +74,8 @@ class StageJob:
     Construction itself performs no I/O. Use create_job/load_job for admission.
     Policy may contain the latest-per-project target-size floor; its absence in
     older jobs means disabled, without rewriting their recorded policy.
+    Version-2 policy explicitly records gc_blobs; its absence in version-1 jobs
+    preserves their original no-GC semantics, including during catch-up.
     """
 
     directory: Path
@@ -141,9 +144,11 @@ def create_job(request: PruneRequest) -> StageJob:
     separate rollback-journal state database under --work-dir. The optional
     latest-per-project floor is persisted for resumed target-size preparation;
     catch-up still restores changed/new sessions without reevaluating retention.
+    New version-2 manifests record the database-blob GC policy and allocate an
+    exact hash-selection cursor so blob-only commits can resume safely.
     """
     policy = {name: getattr(request, name) for name in (
-        "project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only", "keep_latest_per_project",
+        "project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only", "keep_latest_per_project", "gc_blobs",
     )}
     _validate_policy(policy, request.database)
     if not request.keep_latest_per_project:
@@ -162,7 +167,7 @@ def create_job(request: PruneRequest) -> StageJob:
     for path in (target.control_dir.parent, target.control_dir, directory.parent, directory):
         ensure_private_directory(path)
     manifest = {
-        "schema_version": 1, "operation_id": identifier, "target": str(target.path),
+        "schema_version": 2, "operation_id": identifier, "target": str(target.path),
         "target_id": target.target_id, "host": socket.gethostname(), "policy": policy,
         "detection": "session_last_activity_only",
     }
@@ -173,6 +178,7 @@ def create_job(request: PruneRequest) -> StageJob:
             "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);"
             "CREATE TABLE versions (id TEXT PRIMARY KEY, stamp INTEGER NOT NULL, retained INTEGER NOT NULL);"
             "CREATE TABLE selected (id TEXT PRIMARY KEY);"
+            "CREATE TABLE selected_blobs (table_name TEXT, hash TEXT, PRIMARY KEY(table_name,hash));"
             "CREATE TABLE global_events (id TEXT PRIMARY KEY, digest TEXT NOT NULL);"
         )
         _write_meta(state, {
@@ -193,6 +199,8 @@ def load_job(database: str, work_dir: str | None, operation_id: str) -> StageJob
     opening the source; raises PruneError for malformed/future/foreign metadata,
     host mismatch or unsafe paths. Older policies without the optional
     latest-per-project flag retain their original disabled behavior and hashes.
+    Version-1 jobs without gc_blobs retain no-GC behavior; version-2 jobs require
+    that explicit boolean policy. Neither version authorizes external-file GC.
     Reads only bounded private metadata; it never rewrites older manifests.
     """
     if work_dir is None or _ID.fullmatch(operation_id) is None:
@@ -211,14 +219,15 @@ def load_job(database: str, work_dir: str | None, operation_id: str) -> StageJob
     if (directory / "job.json").stat().st_size > 65536:
         raise PruneError("staged job metadata exceeds supported bounds")
     value, _ = _read_canonical_json(directory / "job.json")
-    if not isinstance(value, dict) or set(value) != _MANIFEST_KEYS or type(value["schema_version"]) is not int or value["schema_version"] != 1:
+    if not isinstance(value, dict) or set(value) != _MANIFEST_KEYS or type(value["schema_version"]) is not int or value["schema_version"] not in (1, 2):
         raise PruneError("staged job schema is unsupported")
     if (value["operation_id"], value["target"], value["target_id"], value["host"], value["detection"]) != (
         operation_id, str(target.path), target.target_id, socket.gethostname(), "session_last_activity_only",
     ) or not isinstance(value["policy"], dict):
         raise PruneError("staged job target or host does not match")
     policy = value["policy"]
-    if set(policy) not in (_POLICY_KEYS, _POLICY_KEYS | {"keep_latest_per_project"}):
+    expected_keys = _POLICY_KEYS | ({"gc_blobs"} if value["schema_version"] == 2 else set())
+    if set(policy) not in (expected_keys, expected_keys | {"keep_latest_per_project"}):
         raise PruneError("staged policy is malformed")
     job = StageJob(directory, target.path, target.target_id, operation_id, policy)
     # Reuse the closed native request validator before allowing any job mutation.
@@ -281,7 +290,7 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
     Caller holds job_lock. ``authorize`` receives the native reviewed preview
     before deletion; ``progress`` receives fixed phase names. Returns bounded
     summary metadata. Failures preserve the job; a committed exact deletion set
-    is recognized on retry rather than applying another oldest-N batch. Protected
+    (including database-blob hashes) is recognized on retry rather than applying another oldest-N batch. Protected
     size-target status is saved with the frozen selection and reported on resume.
     """
     meta = read_meta(job)
@@ -316,6 +325,9 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
         with _state_connection(job.state) as state:
             state.execute("DELETE FROM selected")
             state.executemany("INSERT INTO selected VALUES (?)", ((value,) for value in reviewed.evidence.selected_session_ids))
+            if "gc_blobs" in job.policy:
+                state.execute("DELETE FROM selected_blobs")
+                state.executemany("INSERT INTO selected_blobs VALUES (?,?)", reviewed.evidence.selected_blobs)
             result = {} if reviewed.preview.target_size_reached is None else {"target_size_reached": reviewed.preview.target_size_reached}
             _write_meta(state, {**meta, "phase": "pruning", "now_ms": reviewed.evidence.now_ms, "result": result})
             state.commit()
@@ -325,18 +337,29 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
         with _state_connection(job.state) as state:
             selected = {row[0] for row in state.execute("SELECT id FROM selected")}
             expected = {row[0] for row in state.execute("SELECT id FROM versions")}
-        with _source(job.candidate, Budget(timeout_seconds)) as candidate:
-            actual = set(_versions(candidate, Budget(timeout_seconds)))
-        if actual == expected:
+            selected_blobs = set(state.execute("SELECT table_name,hash FROM selected_blobs")) if "gc_blobs" in job.policy else set()
+        budget = Budget(timeout_seconds)
+        with _source(job.candidate, budget) as candidate:
+            actual = set(_versions(candidate, budget))
+            accounted_blobs = bool(_layout(candidate).shared) and job.policy.get("gc_blobs", False) and not job.policy["vacuum_only"]
+            present_blobs = set()
+            for table, key in selected_blobs:
+                budget.check()
+                if candidate.execute(f"SELECT 1 FROM {_quote(table)} WHERE hash=?", (key,)).fetchone():
+                    present_blobs.add((table, key))
+        if actual == expected and present_blobs == selected_blobs:
             if reviewed is None:
                 reviewed = plan_prune(_policy_request(job, timeout_seconds), now_ms=meta["now_ms"])
-            if set(reviewed.evidence.selected_session_ids) != selected:
+            if set(reviewed.evidence.selected_session_ids) != selected or set(reviewed.evidence.selected_blobs) != selected_blobs:
                 raise PruneError("the staged selection changed unexpectedly")
             if not job.policy["vacuum_only"]:
                 apply_prune_plan(reviewed)
-        elif actual != expected - selected:
+        elif actual != expected - selected or present_blobs:
             raise PruneError("staged prune completion is ambiguous; saved files were preserved")
-        meta = {**meta, "phase": "pruned", "result": {**meta["result"], "pruned_sessions": len(selected)}}
+        result = {**meta["result"], "pruned_sessions": len(selected)}
+        if accounted_blobs:
+            result["database_blobs_deleted"] = len(selected_blobs)
+        meta = {**meta, "phase": "pruned", "result": result}
         write_meta(job, meta)
     if meta["phase"] in {"pruned", "vacuum"}:
         if job.policy["vacuum"] or job.policy["vacuum_only"]:
@@ -356,7 +379,9 @@ def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str
     Caller holds job_lock. Compare logical IDs/authoritative time_updated only,
     explicitly accepting unreflected edits. Copy both stored row families and
     parent/fork/job-child dependencies, synchronize independent global metadata,
-    copy newly seen immutable shared blobs, and commit image/versions together. Returns
+    copy missing reachable immutable shared blobs, collect released database
+    payloads under version-2 GC policy, and commit image/versions together.
+    Version-1 and vacuum-only jobs preserve copy-all/no-GC behavior. Returns
     counts and sealed metadata; failures roll back both databases. No source
     writes, retention reevaluation or second vacuum occurs.
     """
@@ -432,6 +457,8 @@ def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str
                 for table, columns, rows in globals_:
                     budget.check()
                     if table in layout.shared:
+                        if job.policy.get("gc_blobs", False) and not job.policy["vacuum_only"]:
+                            continue
                         existing = {row[0] for row in target.execute(f"SELECT hash FROM {_quote(table)}")}
                         _copy_selected(source, target, table, "hash", {row[0] for row in rows} - existing, budget)
                         continue
@@ -447,6 +474,18 @@ def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str
                     budget.check()
                     target.execute("DELETE FROM main.event WHERE aggregate_id=?", (key,))
                 _copy_selected(source, target, "event", "aggregate_id", changed_events, budget)
+                blob_deletions = ()
+                if job.policy.get("gc_blobs", False) and not job.policy["vacuum_only"]:
+                    inventory = blob_inventory(source, references=target, additional=target, deadline=budget.deadline)
+                    if inventory is not None:
+                        gc = inventory.state()
+                        existing = {(table, row[0]) for table in layout.shared for row in target.execute(f"SELECT hash FROM {_quote(table)}")}
+                        for table in layout.shared:
+                            needed = {key for name, key in inventory.sizes.keys() - gc.deleted - existing if name == table}
+                            _copy_selected(source, target, table, "hash", needed, budget)
+                        blob_deletions = tuple(sorted(gc.deleted & existing))
+                        if blob_deletions:
+                            delete_scheduled(target, blob_deletions, budget.check)
                 # All source rows are now copied from one snapshot. Release it
                 # before validating/sealing locally so source WAL can checkpoint.
                 source.rollback()
@@ -465,6 +504,8 @@ def update_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str
                     "restored_pruned_sessions": restored, "dependency_sessions_restored": dependency_count,
                     "deleted_source_sessions": len(removed),
                 }
+                if job.policy.get("gc_blobs", False) and layout.shared and not job.policy["vacuum_only"]:
+                    result["database_blobs_deleted"] = len(blob_deletions)
                 _write_meta(target, {**meta, "phase": "sealing", "source_digest": digest, "generation": meta["generation"] + 1, "result": result}, prefix="tracking.")
                 budget.check()
                 target.commit()
@@ -483,6 +524,8 @@ def seal_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str],
     Caller holds job_lock. Returns ready metadata and verifies a prior ready
     digest before reuse. Unknown phases/changed bytes refuse; SQLite/OS errors
     preserve artifacts. Only private files are opened writable for recovery.
+    Generation-zero sealing also requires every frozen database-blob selection
+    to be absent, rather than acknowledging partially applied pruning.
     """
     meta = read_meta(job)
     if meta["phase"] not in {"ready", "sealing"}:
@@ -504,6 +547,11 @@ def seal_job(job: StageJob, timeout_seconds: float, *, progress: Callable[[str],
         with _state_connection(job.state) as state:
             with _source(job.candidate, budget) as image:
                 retained = set(_versions(image, budget))
+                if meta["generation"] == 0 and "gc_blobs" in job.policy:
+                    for table, key in state.execute("SELECT table_name,hash FROM selected_blobs"):
+                        budget.check()
+                        if image.execute(f"SELECT 1 FROM {_quote(table)} WHERE hash=?", (key,)).fetchone():
+                            raise PruneError("staged candidate still contains a selected blob")
             expected = {row[0] for row in state.execute("SELECT id FROM versions WHERE retained=1")}
             if meta["generation"] == 0:
                 expected -= {row[0] for row in state.execute("SELECT id FROM selected")}
@@ -594,6 +642,8 @@ def read_meta(job: StageJob) -> dict[str, object]:
     Initial protected-size preparation may report boolean target_size_reached
     alongside counts; later catch-up replaces that result rather than claiming
     the original target still holds after restoring changed or new sessions.
+    database_blobs_deleted counts committed database payload deletions under the
+    frozen/new GC policy; it never claims external-file deletion.
     """
     _private(job.state, 0o600)
     with _state_connection(job.state) as state:
@@ -651,9 +701,13 @@ def _cursor_digest(connection, *, prefix=""):
     digest = hashlib.sha256()
     count = 0
     size = 0
-    for table, columns in (("versions", "id,stamp,retained"), ("selected", "id"), ("global_events", "id,digest")):
+    tables = [("versions", "id,stamp,retained"), ("selected", "id"), ("global_events", "id,digest")]
+    schema = prefix + "sqlite_schema"
+    if connection.execute(f"SELECT 1 FROM {schema} WHERE name='selected_blobs' AND type='table'").fetchone():
+        tables.append(("selected_blobs", "table_name,hash"))
+    for table, columns in tables:
         digest.update(_cell(table))
-        for row in connection.execute(f"SELECT {columns} FROM {prefix}{table} ORDER BY id"):
+        for row in connection.execute(f"SELECT {columns} FROM {prefix}{table} ORDER BY {columns}"):
             key = row[0]
             if not isinstance(key, str) or not key or len(key.encode("utf-8")) > 16384:
                 raise PruneError("staged cursor identifier is malformed")
@@ -661,25 +715,27 @@ def _cursor_digest(connection, *, prefix=""):
                 raise PruneError("staged cursor stamps are malformed")
             if table == "global_events" and (not isinstance(row[1], str) or re.fullmatch(r"[0-9a-f]{64}", row[1]) is None):
                 raise PruneError("staged event cursor is malformed")
+            if table == "selected_blobs" and (key not in {"instruction_blob", "blob"} or not isinstance(row[1], str) or not 0 < len(row[1].encode()) <= 16384):
+                raise PruneError("staged blob selection is malformed")
             count += 1
             digest.update(b"R" + _cell(len(row)))
             for item in row:
                 encoded = _cell(item)
                 size += len(encoded)
                 digest.update(encoded)
-            if count > 3 * _MAX_SESSIONS or size > 3 * _MAX_METADATA:
+            if count > 4 * _MAX_SESSIONS or size > 4 * _MAX_METADATA:
                 raise PruneError("staged cursor exceeds supported bounds")
         digest.update(b"E")
     return digest.hexdigest()
 
 
 def _policy_request(job, timeout):
-    return PruneRequest(str(job.candidate), **{**job.policy, "vacuum": False, "vacuum_only": job.policy["vacuum_only"]}, yes=True, timeout_seconds=timeout)
+    return PruneRequest(str(job.candidate), **{**job.policy, "gc_blobs": job.policy.get("gc_blobs", False), "vacuum": False, "vacuum_only": job.policy["vacuum_only"]}, yes=True, timeout_seconds=timeout)
 
 
 def _validate_policy(policy, database):
     from .prune import _normalize_selector
-    if any(type(policy[name]) is not bool for name in ("vacuum", "vacuum_only", "estimate_size")) or type(policy.get("keep_latest_per_project", False)) is not bool:
+    if any(type(policy[name]) is not bool for name in ("vacuum", "vacuum_only", "estimate_size")) or type(policy.get("keep_latest_per_project", False)) is not bool or type(policy.get("gc_blobs", False)) is not bool:
         raise PruneError("staged policy flags are malformed")
     if any(policy[name] is not None and (not isinstance(policy[name], str) or not 0 < len(policy[name]) <= 256) for name in ("project_id", "oldest", "keep_newest", "target_size")):
         raise PruneError("staged policy selectors are malformed")
