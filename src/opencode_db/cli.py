@@ -331,14 +331,15 @@ def _parse_prune_command(arguments: list[str]) -> PruneRequest:
     :class:`PruneRequest` with an explicit or bounded-default database target and
     exactly one validated retention selector or vacuum-only mode. ``--staged``
     selects private-copy preparation; it is dispatched before native mutation.
+    ``--keep-latest-per-project`` is an optional floor for ``--target-size``.
     Raises
     :class:`CliUsageError` for malformed paths, duplicate/unknown options,
     invalid IDs, or selectors. This function neither reads stdin nor changes a
     database.
     """
     command = "prune"
-    allowed = {"db", "project-id", "oldest", "keep-newest", "estimate-size", "target-size", "timeout-seconds", "vacuum", "vacuum-only", "yes", "staged", "progress"}
-    boolean_options = {"estimate-size", "vacuum", "vacuum-only", "yes", "staged", "progress"}
+    allowed = {"db", "project-id", "oldest", "keep-newest", "estimate-size", "target-size", "keep-latest-per-project", "timeout-seconds", "vacuum", "vacuum-only", "yes", "staged", "progress"}
+    boolean_options = {"estimate-size", "keep-latest-per-project", "vacuum", "vacuum-only", "yes", "staged", "progress"}
     options: dict[str, str | bool] = {}
     position = 1
     while position < len(arguments):
@@ -372,6 +373,8 @@ def _parse_prune_command(arguments: list[str]) -> PruneRequest:
         )
     if not vacuum_only and len(selectors) != 1:
         raise CliUsageError(command, "Exactly one prune selector is required.")
+    if options.get("keep-latest-per-project") and "target-size" not in options:
+        raise CliUsageError(command, "--keep-latest-per-project requires --target-size.")
     if selectors:
         selector = selectors[0]
         try:
@@ -396,6 +399,7 @@ def _parse_prune_command(arguments: list[str]) -> PruneRequest:
         oldest=_option(options, "oldest") if "oldest" in options else None,
         keep_newest=_option(options, "keep-newest") if "keep-newest" in options else None,
         target_size=_option(options, "target-size") if "target-size" in options else None,
+        keep_latest_per_project=bool(options.get("keep-latest-per-project", False)),
         estimate_size=bool(options.get("estimate-size", False)),
         vacuum=bool(options.get("vacuum", False)),
         yes=bool(options.get("yes", False)),
@@ -719,7 +723,8 @@ def _execute_staged(request: PruneRequest | StageRequest) -> int:
             lines.append(f"sync_generation: {meta['generation']}")
         if meta["phase"] != "discarded":
             lines += ["candidate: " + json.dumps(str(job.candidate), ensure_ascii=True)]
-            lines += [f"{key}: {value}" for key, value in sorted(meta["result"].items())]
+            lines += [f"{key}: {value}" for key, value in sorted(meta["result"].items()) if key != "target_size_reached"]
+            lines += _target_size_lines(meta["result"].get("target_size_reached"))
             lines += ["next: " + action for action in _staged_actions(job, request.work_dir, meta["phase"])]
         sys.stdout.write("\n".join(lines) + "\n")
         return 0
@@ -849,6 +854,7 @@ def _render_prune_preview(reviewed: ReviewedPrunePlan, stdout: object) -> None:
                         f"{preview.projected_logical_database_bytes_after_prune}",
                     )
                 )
+            lines.extend(_target_size_lines(preview.target_size_reached))
         rendered = "\n".join(lines) + "\n"
         if stdout.write(rendered) != len(rendered):
             raise PruneOperationalError("could not write prune preview", phase="preview_output")
@@ -921,7 +927,12 @@ def _write_prune_confirmation_prompt(
 
 
 def _render_prune_outcome(request: PruneRequest, outcome: PruneOutcome) -> str:
-    """Render safe aggregate prune results, including a committed partial result."""
+    """Render aggregate results and protected-size status without session content.
+
+    ``request`` controls optional estimates/vacuum output; ``outcome`` is the
+    committed (possibly post-vacuum-failure) result. Returns human text, explicitly
+    distinguishing an unreachable logical target from mutation failure. No I/O.
+    """
     if request.vacuum_only:
         return (
             "opencode-db: vacuumed\n"
@@ -942,7 +953,18 @@ def _render_prune_outcome(request: PruneRequest, outcome: PruneOutcome) -> str:
     physical_bytes = outcome.physical_database_bytes
     if physical_bytes is not None:
         lines.append(f"physical_database_bytes_after_vacuum: {physical_bytes}")
+    lines.extend(_target_size_lines(outcome.target_size_reached))
     return "\n".join(lines) + "\n"
+
+
+def _target_size_lines(reached: bool | None) -> list[str]:
+    """Describe the protected logical target only when this policy was requested."""
+    if reached is None:
+        return []
+    lines = [f"target_size_reached: {'yes' if reached else 'no'}"]
+    if not reached:
+        lines.append("size_target_unreachable: protected latest sessions exceed the logical target")
+    return lines
 
 
 def _is_terminal(stream: object) -> bool:
@@ -1623,7 +1645,7 @@ def _help_text(values: Sequence[str]) -> str:
         "show-project": "opencode-db show-project [--db ABSOLUTE_DB] --project-id ID [--estimate-project-size]",
         "show-session": "opencode-db show-session [--db ABSOLUTE_DB] --session-id ID [--estimate-session-size]",
         "list-sessions": "opencode-db list-sessions [--db ABSOLUTE_DB] [--estimate-session-size] [--project-id ID]",
-        "prune": "opencode-db prune [--db ABSOLUTE_DB] ([--project-id ID] (--oldest N|TIME | --keep-newest N|TIME | --target-size N[B|KiB|MiB|GiB|TiB]) [--estimate-size] [--vacuum] | --vacuum-only) [--timeout-seconds SECONDS] [--yes]",
+        "prune": "opencode-db prune [--db ABSOLUTE_DB] ([--project-id ID] (--oldest N|TIME | --keep-newest N|TIME | --target-size N[B|KiB|MiB|GiB|TiB] [--keep-latest-per-project]) [--estimate-size] [--vacuum] | --vacuum-only) [--timeout-seconds SECONDS] [--yes]",
         "export": "opencode-db export [--db ABSOLUTE_DB] --project-dir ABSOLUTE_PROJECT_DIR --export-dir ABSOLUTE_EXPORT_DIR",
         "import": "opencode-db import --target-project-dir ABSOLUTE_TARGET_PROJECT_DIR [--db ABSOLUTE_DB] --import ABSOLUTE_IMPORT_FILE",
         "cleanup preview": "opencode-db cleanup preview [--database ABSOLUTE_PATH] [--scratch-dir ABSOLUTE_PATH] [--deadline-seconds N] [--json]",
@@ -1638,6 +1660,10 @@ def _help_text(values: Sequence[str]) -> str:
         "prune": (
             "Preview fields: sessions_to_prune, sessions_to_keep, "
             "oldest_surviving_session_updated, and optional projected logical bytes.\n"
+            "--keep-latest-per-project requires --target-size: protect each project's latest\n"
+            "time_updated session (ID ascending breaks ties), then delete oldest eligible\n"
+            "sessions until the logical session-data target is met. An unreachable target\n"
+            "is reported without deleting protected sessions. --vacuum shrinks physical size.\n"
             "--yes bypasses only the prompt; zero matches skip confirmation unless "
             "--vacuum remains. --vacuum-only compacts without deleting sessions, and "
             "stale previews refuse with instructions to rerun.\n"

@@ -33,7 +33,8 @@ _ID = re.compile(r"prune-\d{8}T\d{6}Z-[0-9a-f]{24}")
 _META_KEYS = {"phase", "schema", "source_digest", "candidate_sha256", "now_ms", "generation", "result", "cursor_sha256", "job_sha256"}
 _PHASES = {"snapshot", "planning", "pruning", "pruned", "vacuum", "sealing", "ready", "installed", "rolled_back"}
 _MANIFEST_KEYS = {"schema_version", "operation_id", "target", "target_id", "host", "policy", "detection"}
-_RESULT_KEYS = {"pruned_sessions", "new_sessions", "updated_sessions", "restored_pruned_sessions", "dependency_sessions_restored", "deleted_source_sessions"}
+_RESULT_KEYS = {"pruned_sessions", "new_sessions", "updated_sessions", "restored_pruned_sessions", "dependency_sessions_restored", "deleted_source_sessions", "target_size_reached"}
+_POLICY_KEYS = {"project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only"}
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,8 @@ class StageJob:
     Values come from validated target/host-bound metadata. ``candidate`` and
     ``state`` derive fixed filenames; no persisted arbitrary output paths are used.
     Construction itself performs no I/O. Use create_job/load_job for admission.
+    Policy may contain the latest-per-project target-size floor; its absence in
+    older jobs means disabled, without rewriting their recorded policy.
     """
 
     directory: Path
@@ -134,12 +137,16 @@ def create_job(request: PruneRequest) -> StageJob:
     ``request`` supplies the existing retention policy and explicit private local
     work root. Returns a new StageJob; raises PruneError on unsupported selection
     and OS/target errors on allocation. Creates only versioned job metadata and a
-    separate rollback-journal state database under --work-dir.
+    separate rollback-journal state database under --work-dir. The optional
+    latest-per-project floor is persisted for resumed target-size preparation;
+    catch-up still restores changed/new sessions without reevaluating retention.
     """
     policy = {name: getattr(request, name) for name in (
-        "project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only",
+        "project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only", "keep_latest_per_project",
     )}
     _validate_policy(policy, request.database)
+    if not request.keep_latest_per_project:
+        policy.pop("keep_latest_per_project")
     if request.work_dir is None:
         raise PruneError("--staged requires an existing private local --work-dir")
     root = validate_work_directory(request.work_dir)
@@ -183,7 +190,9 @@ def load_job(database: str, work_dir: str | None, operation_id: str) -> StageJob
 
     Parameters select source, store and opaque ID. Returns StageJob without
     opening the source; raises PruneError for malformed/future/foreign metadata,
-    host mismatch or unsafe paths. Reads only bounded private metadata.
+    host mismatch or unsafe paths. Older policies without the optional
+    latest-per-project flag retain their original disabled behavior and hashes.
+    Reads only bounded private metadata; it never rewrites older manifests.
     """
     if work_dir is None or _ID.fullmatch(operation_id) is None:
         raise PruneError("staged operations require --work-dir and an exact prune operation ID")
@@ -208,7 +217,7 @@ def load_job(database: str, work_dir: str | None, operation_id: str) -> StageJob
     ) or not isinstance(value["policy"], dict):
         raise PruneError("staged job target or host does not match")
     policy = value["policy"]
-    if set(policy) != {"project_id", "oldest", "keep_newest", "target_size", "estimate_size", "vacuum", "vacuum_only"}:
+    if set(policy) not in (_POLICY_KEYS, _POLICY_KEYS | {"keep_latest_per_project"}):
         raise PruneError("staged policy is malformed")
     job = StageJob(directory, target.path, target.target_id, operation_id, policy)
     # Reuse the closed native request validator before allowing any job mutation.
@@ -271,7 +280,8 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
     Caller holds job_lock. ``authorize`` receives the native reviewed preview
     before deletion; ``progress`` receives fixed phase names. Returns bounded
     summary metadata. Failures preserve the job; a committed exact deletion set
-    is recognized on retry rather than applying another oldest-N batch.
+    is recognized on retry rather than applying another oldest-N batch. Protected
+    size-target status is saved with the frozen selection and reported on resume.
     """
     meta = read_meta(job)
     reviewed = None
@@ -305,7 +315,8 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
         with _state_connection(job.state) as state:
             state.execute("DELETE FROM selected")
             state.executemany("INSERT INTO selected VALUES (?)", ((value,) for value in reviewed.evidence.selected_session_ids))
-            _write_meta(state, {**meta, "phase": "pruning", "now_ms": reviewed.evidence.now_ms})
+            result = {} if reviewed.preview.target_size_reached is None else {"target_size_reached": reviewed.preview.target_size_reached}
+            _write_meta(state, {**meta, "phase": "pruning", "now_ms": reviewed.evidence.now_ms, "result": result})
             state.commit()
         meta = read_meta(job)
     if meta["phase"] == "pruning":
@@ -324,7 +335,7 @@ def prepare_job(job: StageJob, timeout_seconds: float, *, authorize: Callable[[R
                 apply_prune_plan(reviewed)
         elif actual != expected - selected:
             raise PruneError("staged prune completion is ambiguous; saved files were preserved")
-        meta = {**meta, "phase": "pruned", "result": {"pruned_sessions": len(selected)}}
+        meta = {**meta, "phase": "pruned", "result": {**meta["result"], "pruned_sessions": len(selected)}}
         write_meta(job, meta)
     if meta["phase"] in {"pruned", "vacuum"}:
         if job.policy["vacuum"] or job.policy["vacuum_only"]:
@@ -557,6 +568,9 @@ def read_meta(job: StageJob) -> dict[str, object]:
 
     Returns the closed metadata mapping; it never opens the source. Private
     hot-journal recovery may write the state database. Errors preserve files.
+    Initial protected-size preparation may report boolean target_size_reached
+    alongside counts; later catch-up replaces that result rather than claiming
+    the original target still holds after restoring changed or new sessions.
     """
     _private(job.state, 0o600)
     with _state_connection(job.state) as state:
@@ -569,8 +583,12 @@ def read_meta(job: StageJob) -> dict[str, object]:
         raise PruneError("staged state is malformed") from error
     if not isinstance(value, dict) or set(value) != _META_KEYS or not isinstance(value["phase"], str) or value["phase"] not in _PHASES or type(value["generation"]) is not int or not 0 <= value["generation"] < 2**63 or not isinstance(value["result"], dict):
         raise PruneError("staged state is malformed or unsupported")
-    if not set(value["result"]) <= _RESULT_KEYS or any(type(item) is not int or not 0 <= item <= _MAX_SESSIONS for item in value["result"].values()):
+    if not set(value["result"]) <= _RESULT_KEYS:
         raise PruneError("staged result counts are malformed")
+    for key, item in value["result"].items():
+        expected_type = bool if key == "target_size_reached" else int
+        if type(item) is not expected_type or (expected_type is int and not 0 <= item <= _MAX_SESSIONS):
+            raise PruneError("staged result counts are malformed")
     for key in ("schema", "source_digest", "candidate_sha256", "cursor_sha256", "job_sha256"):
         if value[key] is not None and (not isinstance(value[key], str) or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None):
             raise PruneError("staged state digest is malformed")
@@ -638,7 +656,7 @@ def _policy_request(job, timeout):
 
 def _validate_policy(policy, database):
     from .prune import _normalize_selector
-    if any(type(policy[name]) is not bool for name in ("vacuum", "vacuum_only", "estimate_size")):
+    if any(type(policy[name]) is not bool for name in ("vacuum", "vacuum_only", "estimate_size")) or type(policy.get("keep_latest_per_project", False)) is not bool:
         raise PruneError("staged policy flags are malformed")
     if any(policy[name] is not None and (not isinstance(policy[name], str) or not 0 < len(policy[name]) <= 256) for name in ("project_id", "oldest", "keep_newest", "target_size")):
         raise PruneError("staged policy selectors are malformed")

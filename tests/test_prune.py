@@ -1118,6 +1118,137 @@ class SessionPruneTests(unittest.TestCase):
             self.assertIn("estimated_logical_bytes_deleted: 0", stdout)
             self.assertNotIn("secret-payload", stdout)
 
+    def test_keep_latest_per_project_parses_for_size_pruning_only(self) -> None:
+        """Make the retention floor explicit and reject incompatible selectors."""
+        arguments = ["prune", "--db", "/tmp/opencode.db", "--target-size", "8GiB", "--keep-latest-per-project"]
+        request = cli.parse_command(arguments)
+        self.assertTrue(request.keep_latest_per_project)
+        self.assertTrue(cli.parse_command(arguments + ["--staged"]).keep_latest_per_project)
+        code, help_text, stderr = self._run(["prune", "--help"])
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("--keep-latest-per-project", help_text)
+        self.assertIn("logical session-data target", help_text)
+        for options in (
+            ["--oldest", "1"], ["--keep-newest", "1"], ["--vacuum-only"], [],
+            ["--target-size", "1B", "--keep-latest-per-project"],
+        ):
+            with self.subTest(options=options), self.assertRaises(cli.CliUsageError):
+                cli.parse_command(["prune", "--db", "/tmp/opencode.db", "--keep-latest-per-project", *options])
+        for value in (1, "true", None):
+            with self.subTest(value=value), self.assertRaisesRegex(PruneError, "flag must be boolean"):
+                plan_prune(PruneRequest("/tmp/unused-opencode.db", target_size="1B", keep_latest_per_project=value))
+
+    def test_keep_latest_per_project_deletes_oldest_eligible_until_target(self) -> None:
+        """Protect an old project's sole session before spending the size budget."""
+        with self._temporary_directory() as root:
+            database = root / "opencode.db"
+            self._create_database(database)
+            self._insert_sessions(database)
+            with _connection(database) as connection:
+                connection.execute("INSERT INTO project VALUES ('empty', 'No sessions')")
+                sizes = session_logical_sizes(connection)
+            budget = sum(sizes.values()) - sizes["a-1"]
+            before = database.read_bytes()
+            reviewed = plan_prune(PruneRequest(str(database), target_size=f"{budget}B", keep_latest_per_project=True))
+            self.assertEqual(database.read_bytes(), before)
+            self.assertEqual(reviewed.evidence.selected_session_ids, ("a-1",))
+            self.assertTrue(reviewed.preview.target_size_reached)
+            outcome = apply_prune_plan(reviewed)
+            self.assertEqual(outcome.deleted_sessions, 1)
+            self.assertTrue(outcome.target_size_reached)
+            self.assertEqual(self._session_ids(database), ["a-2", "a-3", "b-1"])
+
+    def test_keep_latest_per_project_reports_unreachable_target_and_vacuums(self) -> None:
+        """Exhaust eligible sessions without removing the protected floor or hiding it."""
+        with self._temporary_directory() as root:
+            database = root / "opencode.db"
+            self._create_database(database)
+            self._insert_sessions(database)
+            self._insert_session(database, "a-large-old", "a", 0, b"x" * (128 * 1024))
+            before = database.stat().st_size
+            code, stdout, stderr = self._run([
+                "prune", "--db", str(database), "--target-size", "1B",
+                "--keep-latest-per-project", "--vacuum", "--yes",
+            ])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(stdout.count("target_size_reached: no"), 2)
+            self.assertIn("protected latest sessions exceed the logical target", stdout)
+            self.assertIn("physical_database_bytes_after_vacuum:", stdout)
+            self.assertEqual(self._session_ids(database), ["a-3", "b-1"])
+            self.assertLess(database.stat().st_size, before)
+            with _connection(database) as connection:
+                for table in _CHILD_TABLES:
+                    owner = "aggregate_id" if table in {"event", "event_sequence"} else "session_id"
+                    self.assertEqual({row[0] for row in connection.execute(f"SELECT {owner} FROM {table}")}, {"a-3", "b-1"})
+            self.assertNotIn("a-large-old", stdout)
+
+    def test_keep_latest_per_project_uses_activity_and_deterministic_ties(self) -> None:
+        """Recent activity wins over creation; equal activity keeps the ascending ID."""
+        for updated in (3 * 86_400_000, 10 * 86_400_000):
+            with self.subTest(updated=updated), self._temporary_directory() as root:
+                database = root / "opencode.db"
+                self._create_database(database)
+                self._insert_sessions(database)
+                with _connection(database) as connection:
+                    connection.execute("ALTER TABLE session ADD COLUMN time_created INTEGER")
+                    connection.execute("UPDATE session SET time_created=time_updated")
+                    connection.execute("UPDATE session SET time_updated=? WHERE id='a-1'", (updated,))
+                prune_sessions(database, target_size="1B", keep_latest_per_project=True)
+                self.assertEqual(self._session_ids(database), ["a-1", "b-1"])
+
+    def test_keep_latest_per_project_respects_scope_and_exact_size_boundaries(self) -> None:
+        """Allow an exact floor/all-session budget while leaving other projects alone."""
+        for retain_all in (False, True):
+            with self.subTest(retain_all=retain_all), self._temporary_directory() as root:
+                database = root / "opencode.db"
+                self._create_database(database)
+                self._insert_sessions(database)
+                with _connection(database) as connection:
+                    sizes = session_logical_sizes(connection, project_id="a")
+                budget = sum(sizes.values()) if retain_all else sizes["a-3"]
+                outcome = prune_sessions(database, project_id="a", target_size=f"{budget}B", keep_latest_per_project=True)
+                self.assertTrue(outcome.target_size_reached)
+                self.assertEqual(self._session_ids(database), ["a-1", "a-2", "a-3", "b-1"] if retain_all else ["a-3", "b-1"])
+
+    def test_keep_latest_per_project_refuses_a_stale_protected_selection(self) -> None:
+        """Recheck the latest-per-project decision inside the writer transaction."""
+        with self._temporary_directory() as root:
+            database = root / "opencode.db"
+            self._create_database(database)
+            self._insert_sessions(database)
+            reviewed = plan_prune(PruneRequest(str(database), target_size="1B", keep_latest_per_project=True))
+            with _connection(database) as connection:
+                connection.execute("UPDATE session SET time_updated=999999999 WHERE id='a-1'")
+            with self.assertRaisesRegex(PruneError, "preview is stale"):
+                apply_prune_plan(reviewed)
+            self.assertEqual(self._session_ids(database), ["a-1", "a-2", "a-3", "b-1"])
+
+    def test_keep_latest_per_project_zero_selection_never_opens_a_writer(self) -> None:
+        """A floor-only database reports the unmet target without authorization or writes."""
+        with self._temporary_directory() as root:
+            database = root / "opencode.db"
+            self._create_database(database)
+            self._insert_session(database, "only", "a", 1, b"body")
+            with patch.object(prune_module, "_open_prune_connection", side_effect=AssertionError("unexpected writer")):
+                code, stdout, stderr = self._run([
+                    "prune", "--db", str(database), "--target-size", "1B", "--keep-latest-per-project",
+                ])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("pruned_sessions: 0", stdout)
+            self.assertIn("target_size_reached: no", stdout)
+            self.assertEqual(self._session_ids(database), ["only"])
+
+    def test_keep_latest_per_project_preserves_parent_dependency_refusals(self) -> None:
+        """Do not cascade-delete a protected child through its selected parent."""
+        with self._temporary_directory() as root:
+            database = root / "opencode.db"
+            self._create_database(database, parent_foreign_key=True)
+            self._insert_session(database, "parent", "a", 1, b"p")
+            self._insert_session(database, "child", "a", 2, b"c", parent_id="parent")
+            with self.assertRaisesRegex(PruneError, "retained session depends"):
+                prune_sessions(database, target_size="1B", keep_latest_per_project=True)
+            self.assertEqual(self._session_ids(database), ["child", "parent"])
+
     def test_target_size_retains_all_at_the_exact_limit_and_deletes_all_below_one_session(self) -> None:
         """Keep all sessions at their complete total and select all once the newest cannot fit."""
         with self._temporary_directory() as root:

@@ -69,7 +69,7 @@ session-linked tables and triggers instead of silently omitting persisted state.
 The human-only active pruning grammar is:
 
 ```text
-opencode-db prune [--db ABSOLUTE_DB] ([--project-id ID] (--oldest N|TIME | --keep-newest N|TIME | --target-size SIZE) [--estimate-size] [--vacuum] | --vacuum-only) [--timeout-seconds SECONDS] [--yes]
+opencode-db prune [--db ABSOLUTE_DB] ([--project-id ID] (--oldest N|TIME | --keep-newest N|TIME | --target-size SIZE [--keep-latest-per-project]) [--estimate-size] [--vacuum] | --vacuum-only) [--timeout-seconds SECONDS] [--yes]
 ```
 
 Exactly one selector is required unless `--vacuum-only` is used. `N` is a positive base-10 session count.
@@ -84,6 +84,19 @@ form deletes candidates older than now minus the duration. `SIZE` is strictly
 the newest contiguous prefix whose complete known session logical estimates fit;
 when the newest session alone is over target it and all older candidates are
 deleted.
+
+Opt-in `--keep-latest-per-project` requires `--target-size`. It protects the first
+session per project in the canonical activity ranking, then selects unprotected
+sessions from that ranking's oldest tail until the retained scoped session logical
+bytes fit the target or no eligible sessions remain. Empty projects require no
+session; project scope leaves other projects alone. Protection never overrides
+existing parent/foreign-key refusal boundaries. The default prefix algorithm is
+unchanged when the flag is absent. With the flag, preview and outcome add
+`target_size_reached: yes|no`, even without size reporting; `no` includes
+`size_target_unreachable: protected latest sessions exceed the logical target`.
+An unreachable floor is a successful bounded best-effort prune, not a mutation
+error. This is a logical session-data budget, not a guaranteed physical file size;
+vacuum remains a separate post-commit operation.
 
 The command first opens only its existing selected database through SQLite
 `mode=ro` and calculates, writes, and flushes this canonical aggregate preview
@@ -210,15 +223,21 @@ Private work-root storage is
 `<work-dir>/.opencode-db/<target-id>/staged-prunes/<prune-id>/`. `job.json` is
 canonical mode-0600 schema version 1 with exact fields `schema_version`,
 `operation_id`, `target`, `target_id`, `host`, `policy`, `detection`. The detection
-value is `session_last_activity_only`; policy carries only the existing retention
-fields. IDs, canonical source and host must match. The JSON size cap is 64 KiB.
+value is `session_last_activity_only`; policy carries the retention fields and an
+optional boolean `keep_latest_per_project`, which defaults to false in older
+manifests. Existing manifest bytes and checksums are not rewritten on load; unknown
+policy fields and malformed flags still refuse. IDs, canonical source and host
+must match. The JSON size cap is 64 KiB.
 `candidate.sqlite`, `state.sqlite` and `.lock` remain private under mode-0700
 directories. No staging tables are installed into the candidate/source schema.
 
 `state.sqlite` records meta, source versions/retention, frozen selected IDs and
 native non-session event markers. Its closed meta mapping holds phase, schema
 identity, logical source digest, candidate SHA-256, captured policy clock,
-generation, bounded result counts and job/cursor checksums. The cursor checksum
+generation, bounded result counts and job/cursor checksums. Result metadata
+also permits boolean `target_size_reached` in the initial preparation result;
+that status is frozen with selection and survives interrupted preparation. Later
+catch-up replaces it without reevaluating retention. The cursor checksum
 binds IDs, stamps, retention bits and selection/marker rows with typed framing;
 the job checksum binds immutable policy/target metadata. Future or changed state
 refuses. Preparation phases are snapshot, planning, pruning, pruned, vacuum,

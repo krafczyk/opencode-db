@@ -117,6 +117,9 @@ class PruneRequest:
     application, and vacuum. ``work_dir`` selects CLI SQLite temporary storage.
     ``staged``/``progress`` select the separate staged CLI workflow; native
     planning/application refuse staged requests rather than touching the source.
+    ``keep_latest_per_project`` optionally protects the latest activity-ranked
+    session in each scoped project during target-size selection, even when that
+    floor cannot fit the logical session-data budget.
     The value has no SQLite or filesystem side effects.
     """
 
@@ -134,6 +137,7 @@ class PruneRequest:
     work_dir: str | None = None
     staged: bool = False
     progress: bool = False
+    keep_latest_per_project: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +163,8 @@ class PrunePreview:
     ``oldest_surviving_session_updated`` is the retained scoped minimum or
     ``None``.  Projected logical fields are populated only when size estimates
     were requested.  Constructing the value performs no I/O or mutation.
+    ``target_size_reached`` reports whether the protected size selection fits
+    its logical session-data budget; it is ``None`` for other requests.
     """
 
     sessions_to_prune: int
@@ -166,6 +172,7 @@ class PrunePreview:
     oldest_surviving_session_updated: int | None
     projected_logical_bytes_deleted: int | None
     projected_logical_database_bytes_after_prune: int | None
+    target_size_reached: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -213,12 +220,15 @@ class PruneOutcome:
     logical payload estimate when requested and are otherwise ``None``.
     ``physical_database_bytes`` is present only after a requested successful
     vacuum. Constructing the result has no side effects.
+    ``target_size_reached`` preserves the reviewed protected-size outcome, even
+    when that retention floor exceeds the target; other requests return ``None``.
     """
 
     deleted_sessions: int
     deleted_logical_bytes: int | None
     logical_database_bytes: int | None
     physical_database_bytes: int | None = None
+    target_size_reached: bool | None = None
 
 
 def parse_selector(value: str) -> tuple[str, int]:
@@ -452,6 +462,7 @@ def prune_sessions(
     oldest: str | None = None,
     keep_newest: str | None = None,
     target_size: str | None = None,
+    keep_latest_per_project: bool = False,
     estimate_size: bool = False,
     vacuum: bool = False,
     now_ms: int | None = None,
@@ -462,7 +473,10 @@ def prune_sessions(
 
     Parameters: ``database`` is an existing absolute regular file; ``project_id``
     optionally scopes candidates to one exact existing project; exactly one
-    selector is supplied unless ``vacuum_only`` is set; ``estimate_size``
+    selector is supplied unless ``vacuum_only`` is set;
+    ``keep_latest_per_project`` protects one latest session per scoped project
+    with ``target_size`` and reports an unattainable target without deleting the
+    floor; ``estimate_size``
     enables human reporting; ``vacuum`` requests post-commit physical
     compaction; ``vacuum_only`` requests physical
     compaction without a selector or deletion; ``now_ms`` optionally fixes the
@@ -486,6 +500,7 @@ def prune_sessions(
             oldest=oldest,
             keep_newest=keep_newest,
             target_size=target_size,
+            keep_latest_per_project=keep_latest_per_project,
             estimate_size=estimate_size,
             vacuum=vacuum,
             timeout_seconds=timeout_seconds,
@@ -500,8 +515,8 @@ def plan_prune(request: PruneRequest, *, now_ms: int | None = None) -> ReviewedP
     """Capture one bounded read-only prune decision from a SQLite snapshot.
 
     Parameters: ``request`` identifies an existing selected database, optional
-    project scope, one retention selector or vacuum-only mode, and size/vacuum
-    options;
+    project scope, one retention selector or vacuum-only mode, size/vacuum
+    options, and an optional latest-per-project floor for target-size selection;
     ``now_ms`` optionally supplies the single clock value used by time-based
     ``keep_newest`` selection and is ignored by selectors that do not use time.
     Returns immutable :class:`ReviewedPrunePlan` evidence that authorizes no
@@ -561,7 +576,8 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
 
     Parameters: ``reviewed`` is an immutable :class:`ReviewedPrunePlan` returned
     by :func:`plan_prune`.  Returns the committed :class:`PruneOutcome`, including
-    requested logical estimates and successful vacuum geometry.  Raises
+    requested logical estimates, optional protected-size target status and
+    successful vacuum geometry. Raises
     :class:`PruneError` when current selection or displayed evidence differs and
     instructs the caller to rerun before any deletion; raises
     :class:`PruneOperationalError` for bounded writer, SQLite, deadline, or
@@ -650,6 +666,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 current.preview.projected_logical_bytes_deleted,
                 logical_database_bytes,
                 None,
+                current.preview.target_size_reached,
             )
             remaining_commit_timeout_ms = int((deadline - time.monotonic()) * 1000)
             phase = "commit"
@@ -668,6 +685,7 @@ def apply_prune_plan(reviewed: ReviewedPrunePlan) -> PruneOutcome:
                 current.preview.projected_logical_bytes_deleted,
                 logical_database_bytes,
                 None,
+                current.preview.target_size_reached,
             )
         assert outcome is not None
         phase = "application_cleanup"
@@ -798,6 +816,8 @@ def _one_selector(
 
 def _normalize_selector(request: PruneRequest) -> PruneSelector:
     """Return the parsed selector retained in reviewed immutable evidence."""
+    if type(request.keep_latest_per_project) is not bool:
+        raise PruneError("keep-latest-per-project flag must be boolean")
     if request.staged:
         raise PruneError("staged requests must use the staged preparation/update workflow")
     if request.vacuum_only:
@@ -805,6 +825,7 @@ def _normalize_selector(request: PruneRequest) -> PruneSelector:
             request.vacuum
             or request.project_id is not None
             or request.estimate_size
+            or request.keep_latest_per_project
             or any(
                 value is not None
                 for value in (request.oldest, request.keep_newest, request.target_size)
@@ -815,6 +836,8 @@ def _normalize_selector(request: PruneRequest) -> PruneSelector:
     name, raw_selector = _one_selector(
         request.oldest, request.keep_newest, request.target_size
     )
+    if request.keep_latest_per_project and name != "target_size":
+        raise PruneError("--keep-latest-per-project requires --target-size")
     if name == "target_size":
         return PruneSelector(name, "size", parse_target_size(raw_selector))
     kind, value = parse_selector(raw_selector)
@@ -860,8 +883,9 @@ def _evaluate_prune(
     if request.project_id is not None:
         _require_project(connection, request.project_id)
     _check_prune_deadline(deadline)
-    candidates, evidence_bytes = _candidate_sessions(
-        connection, request.project_id, deadline
+    candidates, evidence_bytes, protected_ids = _candidate_sessions(
+        connection, request.project_id, deadline,
+        keep_latest_per_project=request.keep_latest_per_project,
     )
     logical_sizes = (
         session_logical_sizes(
@@ -876,7 +900,8 @@ def _evaluate_prune(
         )
     deleted_ids = tuple(
         _select_deleted_ids(
-            candidates, selector, logical_sizes, now_ms=now_ms, deadline=deadline
+            candidates, selector, logical_sizes, now_ms=now_ms, deadline=deadline,
+            protected_ids=protected_ids if request.keep_latest_per_project else None,
         )
     )
     selected = set(deleted_ids)
@@ -888,6 +913,14 @@ def _evaluate_prune(
             break
     deleted_bytes: int | None = None
     database_after: int | None = None
+    target_size_reached: bool | None = None
+    if request.keep_latest_per_project:
+        assert logical_sizes is not None
+        target_size_reached = (
+            sum(logical_sizes.values()) - sum(logical_sizes[session_id] for session_id in deleted_ids)
+            <= selector.value
+        )
+        _check_prune_deadline(deadline)
     if request.estimate_size:
         assert logical_sizes is not None
         deleted_bytes = sum(logical_sizes[session_id] for session_id in deleted_ids)
@@ -905,6 +938,7 @@ def _evaluate_prune(
             oldest_survivor,
             deleted_bytes,
             database_after,
+            target_size_reached,
         ),
     )
 
@@ -942,6 +976,7 @@ def _outcome_from_evidence(evidence: PruneEvidence) -> PruneOutcome:
         evidence.preview.projected_logical_bytes_deleted,
         evidence.preview.projected_logical_database_bytes_after_prune,
         None,
+        evidence.preview.target_size_reached,
     )
 
 
@@ -1078,18 +1113,24 @@ def _require_project(connection: sqlite3.Connection, project_id: str) -> None:
 
 
 def _candidate_sessions(
-    connection: sqlite3.Connection, project_id: str | None, deadline: float | None = None
-) -> tuple[list[tuple[str, int]], int]:
+    connection: sqlite3.Connection, project_id: str | None, deadline: float | None = None,
+    *, keep_latest_per_project: bool = False,
+) -> tuple[list[tuple[str, int]], int, set[str]]:
+    """Capture bounded ranked candidates and optional latest-per-project identities."""
     where = "WHERE project_id = ?" if project_id is not None else ""
     parameters: tuple[object, ...] = (project_id,) if project_id is not None else ()
+    columns = "id, time_updated, project_id" if keep_latest_per_project else "id, time_updated"
     rows = connection.execute(
-        f"SELECT id, time_updated FROM session {where} "
+        f"SELECT {columns} FROM session {where} "
         f"ORDER BY time_updated DESC, id ASC LIMIT {_MAX_PRUNE_CANDIDATES + 1}",
         parameters,
     )
     candidates: list[tuple[str, int]] = []
+    protected_ids: set[str] = set()
+    projects: set[str] = set()
     evidence_bytes = 0
-    for session_id, updated in rows:
+    for row in rows:
+        session_id, updated = row[:2]
         _check_prune_deadline(deadline)
         if not isinstance(session_id, str) or not session_id or type(updated) is not int:
             raise PruneError("database session data is malformed")
@@ -1099,12 +1140,20 @@ def _candidate_sessions(
         if identifier_bytes > _MAX_PRUNE_SESSION_ID_BYTES:
             raise PruneOperationalError("prune candidate evidence exceeds supported bounds")
         evidence_bytes += identifier_bytes + 8
+        if keep_latest_per_project:
+            project = row[2]
+            if not isinstance(project, str) or not project:
+                raise PruneError("database session data is malformed")
+            if project not in projects:
+                evidence_bytes += len(project.encode("utf-8", "surrogatepass"))
+                projects.add(project)
+                protected_ids.add(session_id)
         if evidence_bytes > _MAX_PRUNE_EVIDENCE_BYTES:
             raise PruneOperationalError("prune candidate evidence exceeds supported bounds")
         candidates.append((session_id, updated))
     if len(candidates) != len({session_id for session_id, _updated in candidates}):
         raise PruneError("database session data is malformed")
-    return candidates, evidence_bytes
+    return candidates, evidence_bytes, protected_ids
 
 
 def _validate_global_session_ids(connection: sqlite3.Connection) -> None:
@@ -1128,6 +1177,7 @@ def _select_deleted_ids(
     *,
     now_ms: int | None,
     deadline: float | None = None,
+    protected_ids: set[str] | None = None,
 ) -> list[str]:
     if selector.name == "oldest":
         return _oldest_selection(candidates, selector.kind, selector.value)
@@ -1136,12 +1186,24 @@ def _select_deleted_ids(
     if selector.name == "target_size":
         if logical_sizes is None:
             raise AssertionError("target-size selection requires logical estimates")
+        if protected_ids is not None:
+            retained = sum(logical_sizes.values())
+            selected: list[str] = []
+            for session_id, _updated in reversed(candidates):
+                _check_prune_deadline(deadline)
+                if retained <= selector.value:
+                    break
+                if session_id in protected_ids:
+                    continue
+                selected.append(session_id)
+                retained -= logical_sizes[session_id]
+            return selected
         retained = 0
         for index, (session_id, _updated) in enumerate(candidates):
             _check_prune_deadline(deadline)
             estimate = logical_sizes[session_id]
             if retained + estimate > selector.value:
-                selected: list[str] = []
+                selected = []
                 for candidate_id, _time in candidates[index:]:
                     _check_prune_deadline(deadline)
                     selected.append(candidate_id)

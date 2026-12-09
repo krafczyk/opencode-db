@@ -140,6 +140,87 @@ class StagedPruneTests(unittest.TestCase):
             self.assertEqual(result["result"]["new_sessions"], 1)
             self.assertIn("during-backup", self._ids(job.candidate))
 
+    def test_latest_per_project_policy_survives_resume_and_reports_unreachable_target(self):
+        """Freeze the floor on the copy and preserve normal catch-up without repruning."""
+        with tempfile.TemporaryDirectory(dir=_ROOT) as directory:
+            database, work = self._fixture(Path(directory))
+            job = stage.create_job(PruneRequest(
+                str(database), target_size="1B", keep_latest_per_project=True,
+                staged=True, work_dir=str(work),
+            ))
+            with stage.job_lock(job), self.assertRaisesRegex(RuntimeError, "pause"):
+                stage.prepare_job(job, 30, authorize=lambda _: (_ for _ in ()).throw(RuntimeError("pause")), progress=lambda _: None)
+            loaded = stage.load_job(str(database), str(work), job.operation_id)
+            self.assertTrue(loaded.policy["keep_latest_per_project"])
+            code, stdout, stderr = self._run([
+                "prune", "update", "--db", str(database), "--work-dir", str(work),
+                "--operation", job.operation_id, "--yes",
+            ])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("target_size_reached: no", stdout)
+            self.assertEqual(self._ids(job.candidate), {"a-3", "b-1"})
+            self.assertEqual(len(self._ids(database)), 4)
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute("UPDATE session SET time_updated=999999999 WHERE id='a-1'")
+                connection.commit()
+            with stage.job_lock(job), patch.object(stage, "apply_prune_plan", side_effect=AssertionError("pruning repeated")):
+                stage.update_job(loaded, 30, progress=lambda _: None)
+            self.assertEqual(self._ids(job.candidate), {"a-1", "a-3", "b-1"})
+
+    def test_existing_staged_policy_without_latest_flag_remains_resumable(self):
+        """Read old closed manifests as floor-disabled without rewriting their authority."""
+        with tempfile.TemporaryDirectory(dir=_ROOT) as directory:
+            database, work = self._fixture(Path(directory))
+            job = stage.create_job(PruneRequest(str(database), oldest="1", staged=True, work_dir=str(work)))
+            manifest = json.loads((job.directory / "job.json").read_text())
+            self.assertNotIn("keep_latest_per_project", manifest["policy"])
+            before = (job.directory / "job.json").read_bytes()
+            loaded = stage.load_job(str(database), str(work), job.operation_id)
+            with stage.job_lock(loaded):
+                stage.prepare_job(loaded, 30, authorize=lambda _: None, progress=lambda _: None)
+            self.assertEqual(len(self._ids(loaded.candidate)), 3)
+            self.assertEqual((job.directory / "job.json").read_bytes(), before)
+
+    def test_protected_target_status_survives_frozen_selection_interruption(self):
+        """Resume the same selected IDs and unmet-target status without new authorization."""
+        with tempfile.TemporaryDirectory(dir=_ROOT) as directory:
+            database, work = self._fixture(Path(directory))
+            job = stage.create_job(PruneRequest(str(database), target_size="1B", keep_latest_per_project=True, staged=True, work_dir=str(work)))
+            def pause(phase):
+                if phase.startswith("pruning:"):
+                    raise RuntimeError("pause before deletion")
+            with stage.job_lock(job), self.assertRaisesRegex(RuntimeError, "pause before deletion"):
+                stage.prepare_job(job, 30, authorize=lambda _: None, progress=pause)
+            self.assertEqual(stage.read_meta(job)["result"], {"target_size_reached": False})
+            loaded = stage.load_job(str(database), str(work), job.operation_id)
+            with stage.job_lock(loaded):
+                result = stage.prepare_job(loaded, 30, authorize=lambda _: self.fail("selection already authorized"), progress=lambda _: None)
+            self.assertEqual(result["result"], {"target_size_reached": False, "pruned_sessions": 2})
+            self.assertEqual(self._ids(loaded.candidate), {"a-3", "b-1"})
+            code, stdout, stderr = self._run([
+                "prune", "status", "--db", str(database), "--work-dir", str(work), "--operation", job.operation_id,
+            ])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("target_size_reached: no", stdout)
+            with stage._state_connection(job.state) as connection:
+                meta = stage.read_meta(job)
+                meta["result"]["target_size_reached"] = 1
+                stage._write_meta(connection, meta)
+                connection.commit()
+            with self.assertRaisesRegex(PruneError, "result counts are malformed"):
+                stage.read_meta(job)
+
+    def test_staged_latest_per_project_flag_rejects_non_boolean_policy(self):
+        """An invalid persisted floor must not become a truthy destructive policy."""
+        with tempfile.TemporaryDirectory(dir=_ROOT) as directory:
+            database, work = self._fixture(Path(directory))
+            job = stage.create_job(PruneRequest(str(database), target_size="1B", keep_latest_per_project=True, staged=True, work_dir=str(work)))
+            manifest = json.loads((job.directory / "job.json").read_text())
+            manifest["policy"]["keep_latest_per_project"] = "true"
+            stage._write_json(job.directory / "job.json", manifest)
+            with self.assertRaisesRegex(PruneError, "flags are malformed"):
+                stage.load_job(str(database), str(work), job.operation_id)
+
     def test_updates_new_changed_deleted_and_restored_sessions_without_reapplying_prune(self):
         """Whole families replace, pruned changes restore, and unchanged pruned IDs stay absent."""
         with tempfile.TemporaryDirectory(dir=_ROOT) as directory:

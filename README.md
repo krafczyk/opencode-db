@@ -513,7 +513,7 @@ offline SQLite integrity check first when index corruption is suspected.
 ```bash
 opencode-db prune [--db /absolute/path/opencode.db] \
   ([--project-id ID] \
-    (--oldest N|TIME | --keep-newest N|TIME | --target-size SIZE) \
+    (--oldest N|TIME | --keep-newest N|TIME | --target-size SIZE [--keep-latest-per-project]) \
     [--estimate-size] [--vacuum] | --vacuum-only) \
   [--timeout-seconds SECONDS] [--work-dir /absolute/private/local-work] [--yes]
 ```
@@ -529,6 +529,31 @@ older than now minus the duration. `SIZE` uses the explicit grammar
 `N[B|KiB|MiB|GiB|TiB]`; it retains a newest prefix whose complete session logical
 estimates fit the target. If the newest session itself exceeds the target, it and
 all older candidates are pruned.
+
+To keep at least one session in every project while trimming to a size budget:
+
+```bash
+opencode-db prune --target-size 8GiB --keep-latest-per-project --vacuum
+```
+
+`--keep-latest-per-project` is opt-in and requires `--target-size`. It protects
+the session with the greatest **`time_updated`** in each project (ID ascending
+breaks ties), including a project's sole session even if that session is old.
+Projects with no sessions need no placeholder. With `--project-id`, only that
+project is considered and other projects remain untouched. The budget is the
+sum of complete logical session-data estimates in the selected scope, not the
+physical `.db` file size or unrelated database metadata.
+
+The tool then deletes unprotected sessions globally oldest-first, using the tail
+of the same canonical ranking, until the remaining session data fits the target.
+If protected sessions alone exceed it, all eligible sessions are selected and the
+protected floor remains. Preview and result print `target_size_reached: no` and
+an explicit unreachable-target message; the operation still exits successfully
+when the authorized deletion/optional vacuum succeeds. Otherwise the status is
+`yes`. These fields appear even without `--estimate-size`. Existing parent and
+foreign-key dependency refusals still apply: the flag does not authorize cascading
+deletion of protected sessions or silently expand the retained set to ancestors.
+Omitting the flag preserves the original size-selection behavior above.
 
 `--estimate-size` reports projected logical bytes before authorization and
 committed logical bytes after pruning without rendering row data. Ordinary
@@ -635,6 +660,15 @@ deletion. Unchanged pruned sessions stay deleted; necessary existing parent
 dependencies of new/restored sessions are also restored. Consequently, catch-up
 may exceed the original keep-count or size target. Repeated updates replace
 owned rows rather than duplicating messages, parts, events or todos.
+
+The latest-per-project option is saved in the staged policy and survives resumed
+preparation; use it on the initial `prune --target-size ... --staged` command.
+Older staged jobs without the option remain resumable with their original policy.
+Initial preparation/status retains its `target_size_reached` result. Catch-up does
+not reapply the size target or floor: it restores new/changed sessions and removes
+source-deleted sessions as usual, replaces the preparation result, and makes no
+claim that the updated candidate still fits the original budget or retains a
+project whose sessions were explicitly deleted from the source.
 
 **Accepted limitation: timestamp-only sync can miss message/tool/metadata edits
 or deletions within a session when its parent activity timestamp is unchanged.**
